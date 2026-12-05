@@ -1,0 +1,50 @@
+<svg width="1200" height="440" viewBox="0 0 600 220" xmlns="http://www.w3.org/2000/svg">
+
+  <desc>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication</desc>
+  <metadata>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication</metadata>
+  <!-- 背景 -->
+  <rect width="600" height="250" fill="white" stroke="none"/>
+  <!-- 设备 A -->
+  <rect x="50" y="60" width="120" height="130" fill="none" stroke="#333" stroke-width="2"/>
+  <text x="110" y="40" text-anchor="middle" font-family="Arial" font-size="14" font-weight="bold" fill="#333">设备 A</text>
+  <!-- 设备 B -->
+  <rect x="430" y="60" width="120" height="130" fill="none" stroke="#333" stroke-width="2"/>
+  <text x="490" y="40" text-anchor="middle" font-family="Arial" font-size="14" font-weight="bold" fill="#333">设备 B</text>
+  <!-- 设备 A 引脚标注 -->
+  <text x="130" y="90" font-family="Arial" font-size="12" fill="#333">TX</text>
+  <text x="130" y="125" font-family="Arial" font-size="12" fill="#333">RX</text>
+  <text x="130" y="160" font-family="Arial" font-size="12" fill="#333">GND</text>
+  <!-- 设备 B 引脚标注 -->
+  <text x="440" y="90" font-family="Arial" font-size="12" fill="#333">TX</text>
+  <text x="440" y="125" font-family="Arial" font-size="12" fill="#333">RX</text>
+  <text x="440" y="160" font-family="Arial" font-size="12" fill="#333">GND</text>
+  <!-- 连接线 -->
+  <!-- A的TX到B的RX (红色，交叉) -->
+  <line x1="170" y1="85" x2="250" y2="85" stroke="#e74c3c" stroke-width="2"/>
+  <line x1="250" y1="85" x2="350" y2="120" stroke="#e74c3c" stroke-width="2"/>
+  <line x1="350" y1="120" x2="430" y2="120" stroke="#e74c3c" stroke-width="2"/>
+  <!-- A的RX到B的TX (绿色，交叉) -->
+  <line x1="170" y1="120" x2="250" y2="120" stroke="#27ae60" stroke-width="2"/>
+  <line x1="250" y1="120" x2="350" y2="85" stroke="#27ae60" stroke-width="2"/>
+  <line x1="350" y1="85" x2="430" y2="85" stroke="#27ae60" stroke-width="2"/>
+  <!-- GND (黑色，直连) -->
+  <line x1="170" y1="155" x2="430" y2="155" stroke="#2c3e50" stroke-width="2"/>
+  <!-- 箭头 -->
+  <defs>
+    <marker id="redArrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#e74c3c"/>
+    </marker>
+    <marker id="greenArrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#27ae60"/>
+    </marker>
+  </defs>
+  <!-- A TX → B RX 箭头 -->
+  <line x1="350" y1="120" x2="430" y2="120" stroke="#e74c3c" stroke-width="2" marker-end="url(#redArrow)"/>
+  <!-- B TX → A RX 箭头 -->
+  <line x1="250" y1="120" x2="170" y2="120" stroke="#27ae60" stroke-width="2" marker-end="url(#greenArrow)"/>
+  <!-- 连接线标注 -->
+  <text x="300" y="140" text-anchor="middle" font-family="Arial" font-size="11" fill="#27ae60">A RX ← B TX</text>
+  <text x="300" y="75" text-anchor="middle" font-family="Arial" font-size="11" fill="#e74c3c">A TX → B RX</text>
+  <text x="300" y="170" text-anchor="middle" font-family="Arial" font-size="11" fill="#2c3e50">公共地线</text>
+  <!-- Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication -->
+</svg>

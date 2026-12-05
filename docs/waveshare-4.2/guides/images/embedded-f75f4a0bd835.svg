@@ -1,0 +1,49 @@
+<svg width="1040" height="220" viewBox="0 70 520 110" xmlns="http://www.w3.org/2000/svg">
+
+  <desc>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Analog-Input</desc>
+  <metadata>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Analog-Input</metadata>
+  <!-- 白色背景矩形 -->
+  <rect width="200%" height="200%" fill="white"/>
+  <!-- 输入模拟信号 -->
+  <rect x="20" y="100" width="80" height="50" fill="#f3f4f6" stroke="#666" stroke-width="1" rx="5"/>
+  <text x="60" y="120" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">模拟信号</text>
+  <text x="60" y="135" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">0-3.3V</text>
+  <!-- 箭头1 -->
+  <path d="M 105 125 L 135 125" stroke="#333" stroke-width="2" marker-end="url(#arrowhead)"/>
+  <!-- ADC转换器 -->
+  <rect x="140" y="80" width="100" height="90" fill="#e5e7eb" stroke="#333" stroke-width="2" rx="10"/>
+  <text x="190" y="105" text-anchor="middle" font-family="Arial" font-size="12" fill="#333" font-weight="bold">ADC</text>
+  <text x="190" y="120" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">12位分辨率</text>
+  <text x="190" y="135" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">4096级</text>
+  <text x="190" y="150" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">模数转换器</text>
+  <!-- 箭头2 -->
+  <path d="M 245 125 L 275 125" stroke="#333" stroke-width="2" marker-end="url(#arrowhead)"/>
+  <!-- 输出数字值 -->
+  <rect x="280" y="100" width="80" height="50" fill="#f3f4f6" stroke="#666" stroke-width="1" rx="5"/>
+  <text x="320" y="120" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">数字值</text>
+  <text x="320" y="135" text-anchor="middle" font-family="Arial" font-size="10" fill="#333">0-4095</text>
+  <!-- ESP32处理 -->
+  <rect x="400" y="90" width="100" height="70" fill="#dbeafe" stroke="#2563eb" stroke-width="2" rx="10"/>
+  <text x="450" y="110" text-anchor="middle" font-family="Arial" font-size="11" fill="#2563eb" font-weight="bold">ESP32</text>
+  <text x="450" y="125" text-anchor="middle" font-family="Arial" font-size="9" fill="#2563eb">analogRead()</text>
+  <text x="450" y="140" text-anchor="middle" font-family="Arial" font-size="9" fill="#2563eb">程序处理</text>
+  <!-- 箭头3 -->
+  <path d="M 365 125 L 395 125" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowhead2)"/>
+  <!-- 电压刻度示意 -->
+  <g transform="translate(60, 180)">
+    <text x="0" y="20" font-family="Arial" font-size="11" fill="#666">电压对应关系：</text>
+    <text x="140" y="20" font-family="Arial" font-size="10" fill="#666">0V → 数字值 0</text>
+    <!-- <text x="120" y="20" font-family="Arial" font-size="10" fill="#666">1.65V → 数字值 2048</text> -->
+    <text x="280" y="20" font-family="Arial" font-size="10" fill="#666">3.3V → 数字值 4095</text>
+  </g>
+  <!-- 箭头标记定义 -->
+  <defs>
+    <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#333"/>
+    </marker>
+    <marker id="arrowhead2" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+  </defs>
+  <!-- Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Analog-Input -->
+</svg>

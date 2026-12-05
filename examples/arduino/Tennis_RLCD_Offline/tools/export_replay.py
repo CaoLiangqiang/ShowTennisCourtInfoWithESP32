@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Export the fixed Tennis ReplayCollector result used by the offline sketch.
+
+The exporter intentionally goes through the Tennis package's structured
+``ReplayCollector`` and ``domain.evaluate`` APIs.  It does not parse the
+human-facing demo output and does not synthesize slot data.
+
+Example::
+
+    python3 examples/arduino/Tennis_RLCD_Offline/tools/export_replay.py \
+        --tennis-root vendor/tennis
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+# Set this before importing the Tennis package so an export never leaves
+# __pycache__ artifacts in the source checkout.
+sys.dont_write_bytecode = True
+
+
+VENUE = "绿茵网球中心"
+DATE = "2026-11-23"
+START_MIN = 18 * 60
+END_MIN = 20 * 60
+HOURLY_YUAN = 150
+MIN_DURATION = END_MIN - START_MIN
+
+
+def _args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tennis-root",
+        type=Path,
+        required=True,
+        help="Tennis checkout containing the tennis/ package and fixtures/.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "src" / "data" / "TennisReplay.generated.h",
+        help="generated header path (defaults to this sketch's src/data/).",
+    )
+    return parser.parse_args()
+
+
+def _cpp_string(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _source_revision(root: Path) -> str:
+    revision_file = root / "SOURCE_COMMIT"
+    if revision_file.is_file():
+        revision = revision_file.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise SystemExit(f"invalid Tennis source revision in {revision_file}")
+        return revision
+
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"cannot read Tennis source revision: {exc}") from exc
+    revision = completed.stdout.strip()
+    if not revision:
+        raise SystemExit("Tennis source revision is empty")
+    return revision
+
+
+def _evaluate(root: Path) -> tuple[dict, dict, str]:
+    root = root.expanduser().resolve()
+    if not (root / "tennis" / "collector.py").is_file():
+        raise SystemExit(f"not a Tennis checkout: {root}")
+    sys.path.insert(0, str(root))
+
+    # Imports must remain below sys.dont_write_bytecode and the source-root
+    # insertion above.
+    from tennis.collector import ReplayCollector
+    from tennis.domain import evaluate
+    from tennis.demo import BASE
+    from tennis.model import Rules
+
+    now = BASE
+    rules = Rules(
+        venue=VENUE,
+        date_start=DATE,
+        date_end=DATE,
+        start_min=START_MIN,
+        end_min=END_MIN,
+        min_duration=MIN_DURATION,
+        hourly_fen=HOURLY_YUAN * 100,
+    )
+    snapshot = ReplayCollector()(rules, now)
+    result = evaluate(rules, snapshot, now)
+    key = '["green-tennis-center","2026-11-23",1080,1200]'
+    window = result.get("windows", {}).get(key)
+    if not isinstance(window, dict) or window.get("status") != "available":
+        raise SystemExit(f"expected available replay window, got: {window!r}")
+    choices = window.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:
+        raise SystemExit(f"expected one matching court, got: {choices!r}")
+    choice = choices[0]
+    if choice.get("court") != "场号待确认":
+        raise SystemExit(f"unexpected court label: {choice.get('court')!r}")
+    if choice.get("hourly_max_fen") != HOURLY_YUAN * 100:
+        raise SystemExit(f"unexpected hourly price: {choice!r}")
+    if choice.get("total_fen") != HOURLY_YUAN * 100 * 2:
+        raise SystemExit(f"unexpected total price: {choice!r}")
+
+    observation = snapshot["venues"][0]["days"][DATE]
+    captured_at = snapshot.get("captured_at")
+    if captured_at != "2026-11-23T14:39:00+08:00":
+        raise SystemExit(f"unexpected capture timestamp: {captured_at!r}")
+    if observation.get("coverage") != "partial":
+        raise SystemExit(f"expected partial replay coverage, got: {observation.get('coverage')!r}")
+    return snapshot, result, _source_revision(root)
+
+
+def _header(snapshot: dict, result: dict, revision: str) -> str:
+    window = result["windows"]['["green-tennis-center","2026-11-23",1080,1200]']
+    choice = window["choices"][0]
+    captured_at = snapshot["captured_at"]
+    captured_display = captured_at[:16].replace("T", " ")
+    total_yuan = choice["total_fen"] // 100
+    partial = snapshot["venues"][0]["days"][DATE]["coverage"] != "complete"
+    return """#pragma once
+
+// Generated by tools/export_replay.py from Tennis ReplayCollector + domain.evaluate.
+// Historical source: 2026-11-23 14:39 Asia/Shanghai; source data is partial.
+// Re-run with --tennis-root pointing at the Tennis checkout to regenerate.
+namespace tennis_replay {
+
+constexpr char kVenue[] = %s;
+constexpr char kDate[] = %s;
+constexpr char kCapturedAt[] = %s;
+constexpr char kStart[] = "18:00";
+constexpr char kEnd[] = "20:00";
+constexpr char kCourt[] = %s;
+constexpr char kSourceRevision[] = %s;
+
+constexpr int kHourlyYuan = %d;
+constexpr int kTotalYuan = %d;
+constexpr int kDurationMinutes = %d;
+constexpr bool kPartial = %s;
+
+}  // namespace tennis_replay
+""" % (
+        _cpp_string(window["venue"]),
+        _cpp_string(window["date"]),
+        _cpp_string(captured_display),
+        _cpp_string(choice["court"]),
+        _cpp_string(revision),
+        choice["hourly_max_fen"] // 100,
+        total_yuan,
+        window["end"] - window["start"],
+        "true" if partial else "false",
+    )
+
+
+def main() -> None:
+    args = _args()
+    snapshot, result, revision = _evaluate(args.tennis_root)
+    output = args.output.expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(_header(snapshot, result, revision).encode("utf-8"))
+    print(f"wrote {output}")
+
+
+if __name__ == "__main__":
+    main()

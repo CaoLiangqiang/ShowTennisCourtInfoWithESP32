@@ -1,0 +1,27 @@
+# Local archives and generated output
+/.local/
+/upstream/
+/recordings/
+/vendor/tennis/
+**/build/
+*.bundle
+.DS_Store
+
+# Local Python and server state
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+device.token
+request-header
+snapshot.json
+*.sqlite*
+Xauthority

@@ -1,0 +1,277 @@
+# 网球余场直连屏：VPS 迁移与运维手册
+
+本手册交接的是 `Tennis_RLCD_Direct`：开发板通过 2.4 GHz Wi-Fi，以 HTTPS
+拉取六行、只读的余场快照。它**不**负责预订、付款、读取聊天记录，不能绕过
+微信登录；采集始终来自操作员已在官方 Linux 微信客户端中完成登录的私有桌面。
+
+适用对象是已有 `tennis-monitor.service` 和 `tennis-wechat-2g.service` 的 VPS，或
+持有私有迁移包、按受控源码重建同一套服务的操作员。文中的示例账户是 Ubuntu 22.04 上的
+`ubuntu`，但所有路径均应替换为实际部署账户的绝对路径。
+
+## 1. 边界、组件与文件
+
+数据路径如下。快照服务绝不读取 SQLite、微信会话或截图，只读取原子替换的
+`snapshot.json`；Nginx 只转发同一个 Bearer 请求到本机回环端口。
+
+```text
+官方 Linux 微信（本人已登录的私有 X11 桌面）
+  └─ tennis-monitor.service
+       └─ collect_green.py（最多 155 秒；OCR 临时文件在 /dev/shm）
+            └─ ~/.local/state/tennis-direct/snapshot.json
+                 └─ tennis-display-direct.service（127.0.0.1:8766）
+                      └─ 已启用 TLS 的 Nginx
+                           └─ https://<public-host>/tennis-display/v1/snapshot
+                                └─ ESP32-S3-RLCD-4.2
+```
+
+| 项目 | 作用 | 是否可进 Git |
+| --- | --- | --- |
+| `vendor/tennis/` | 私有迁移包解出的完整 Tennis 源码快照；用于重建、审查 Green 修复和核对来源身份 | 不可以；上游仓库为私有，目录必须被 Git 忽略 |
+| `~/tennis` | 实际 `tennis-monitor` 运行目录；采集脚本必须复用它的 `.venv` 和该服务的环境 | 不要复制其私有状态到 Git |
+| `~/.config/tennis/`、微信私有桌面目录、SQLite | 已授权登录、会话配置和运行数据 | 不可以 |
+| `~/.local/state/tennis-direct/device.token` | 屏幕的只读 Bearer 令牌，文件权限必须为 `0600` | 不可以 |
+| `~/.local/state/tennis-direct/snapshot.json` | 最新安全的六行显示文本 | 不提交；状态文件 |
+| `deploy/tennis-display/` | 无凭据的 service、timer、Nginx location 和环境变量样例 | 可以 |
+| `deploy/tennis-display/access/` | 可提交的 `ssh_config.example`、`endpoint.txt.example` 等无真实元数据样例 | 可以；不得替换为真实地址、主机指纹或证书 |
+| `.local/vps-access/` | 从私有 sidecar 解出的实际 SSH 配置、已钉扎主机公钥、公开 TLS 证书及 endpoint | 不可以；必须被 Git 忽略，禁止转发或打包提交 |
+
+`collect_green.py --project` 不是随意选择源码目录：它会从正在运行的
+`tennis-monitor.service` 进程读取受控环境，再调用该 `--project/.venv/bin/python`。
+因此在已有 VPS 上，`TENNIS_MONITOR_PROJECT` 必须是该 monitor 真正运行的目录；
+不要把它误指向显示仓库的 `vendor/tennis`。
+
+## 2. 先判断：接管现有 VPS 还是重建
+
+### 接管已存在的 VPS（优先）
+
+1. 从受信渠道取得主机指纹，和私有 sidecar 解出后的
+   `.local/vps-access/known_hosts` 中的 ED25519 公钥指纹逐字核对。
+   第一次连接前如有不一致，先通过云厂商控制台或既有管理员确认；不要用
+   `ssh-keyscan` 把网络返回值当作身份验证，也不要用 `StrictHostKeyChecking=no`。
+2. 在仓库根目录使用私有 `.local/vps-access/ssh_config`。它只允许已钉扎的主机
+   密钥；认证仍使用操作员自己的 SSH 凭据。确认身份后只做读取检查：
+
+   ```sh
+   ssh -F .local/vps-access/ssh_config tennis-vps \
+     'systemctl --user status tennis-monitor.service tennis-wechat-2g.service --no-pager; \
+      systemctl --user show tennis-monitor.service -p MainPID --value; \
+      systemctl --user cat tennis-monitor.service'
+   ```
+
+   预期看到 monitor 有有效 PID、运行账户有自己的 user systemd 会话，且其
+   `WorkingDirectory` 与计划写入 `TENNIS_MONITOR_PROJECT` 的目录一致。服务正常
+   不等于当前有余场；没有新鲜快照时 HTTP 503 是安全的失败状态。
+3. 已有主机的公开 HTTPS 端点和公开证书分别在私有
+   `.local/vps-access/endpoint.txt` 与 `.local/vps-access/certificate.pem`。先验证
+   hostname 和链路，不要跳过证书校验：
+
+   ```sh
+   endpoint=$(tr -d '\r\n' < .local/vps-access/endpoint.txt)
+   host=${endpoint#https://}
+   host=${host%%/*}
+   openssl s_client -connect "${host}:443" -servername "$host" \
+     -CAfile .local/vps-access/certificate.pem -verify_return_error </dev/null
+   unset endpoint host
+   ```
+
+   若端点使用非 443 端口，按 URL 的实际主机和端口调整上面命令。sidecar 中的
+   `certificate.pem` 必须是能验证该端点的公开信任链/锚；不能以 `-k`、
+   `setInsecure()` 或未校验的叶证书替代它。
+
+### 从头重建
+
+本仓库的公开 clone 不包含 Tennis server 源码，也不能从这里下载私有上游。先取得
+私有迁移 ZIP（其中含完整的 `vendor/tennis/` 与保留的本地 Green 修复）或已有私有
+上游 checkout；在隔离环境中以该副本的来源标识、提交或随附说明核验版本，并运行
+其测试/配置检查。随后把它部署为实际 monitor 目录（例如 `~/tennis`），建立
+`.venv`，再按该源码随附的 VPS 文档安装 monitor、私有 X11 桌面和官方 Linux 微信。
+不要从本仓库或备份恢复别人的微信令牌、cookie、二维码、Xauthority、SQLite 或
+登录目录。
+
+重建的最低外部条件如下：
+
+- Ubuntu 22.04 x86-64 或经重新验证的等价 Linux；为 monitor 保留足够内存，原
+  2 GB 实例的微信/OCR 组合需要单独复测。
+- 官方 Linux 微信、Xvfb、Openbox、D-Bus、X11 工具、ImageMagick 与 Tesseract，且
+  `chi_sim` 和 `eng` 语言数据可用。
+- 仅本人可见的官方客户端查看路径（例如绑定到 loopback 后经 SSH 隧道访问）。由
+  账号本人在官方客户端扫码和确认登录；不要截存二维码、共享屏幕录像或尝试 API/
+  cookie/协议绕过。
+- 2.4 GHz WPA/WPA2 Wi-Fi（SSID 1–32 字节；密码 8–63 个可打印 ASCII 字符）、能从
+  开发板访问的公共 HTTPS 域名，以及可验证的公开 CA 证书。
+
+Green 选场配置应基于已验证的窗口尺寸和可见 UI。当前规范的
+`navigation.ocr_regions` 为：
+
+```json
+[[44, 20, 147, 60], [0, 295, 290, 100], [130, 397, 204, 82], [0, 528, 410, 137]]
+```
+
+它只能放在实际部署账户的私有 `wechat-green-410.json` 中；替换窗口、字体、微信
+版本或场馆页面后都要重新验证坐标和 OCR，不能凭旧坐标假设仍然正确。
+
+## 3. 安装显示侧服务
+
+以下步骤不改动已有 `tennis-monitor` 或微信服务。假设显示仓库已受控地放在
+`$HOME/tennis-display`；若不同，环境文件中的路径必须全部改为绝对路径。
+
+```sh
+display_root="$HOME/tennis-display"
+cfg="$HOME/.config/tennis-display"
+state="$HOME/.local/state/tennis-direct"
+
+umask 077
+install -d -m 700 "$cfg" "$state" "$HOME/.config/systemd/user"
+install -m 600 "$display_root/deploy/tennis-display/display.env.example" "$cfg/display.env"
+install -m 644 "$display_root/deploy/tennis-display/tennis-display-direct.service" \
+  "$display_root/deploy/tennis-display/tennis-display-green-collect.service" \
+  "$display_root/deploy/tennis-display/tennis-display-green-collect.timer" \
+  "$HOME/.config/systemd/user/"
+```
+
+编辑 `$cfg/display.env`，写入真实绝对路径。`EnvironmentFile` **不展开** `$HOME`、
+`~` 或其他 shell 变量。该文件不存凭据，仍保持 `0600`，以免后续加入私有设置时
+意外泄露。
+
+```ini
+TENNIS_DISPLAY_ROOT=/home/ubuntu/tennis-display
+TENNIS_MONITOR_PROJECT=/home/ubuntu/tennis
+TENNIS_DISPLAY_STATE_DIR=/home/ubuntu/.local/state/tennis-direct
+```
+
+首次安装时在服务器本地生成只读设备令牌。已有令牌应继续使用。新建过程
+把令牌直接写入私有文件，板端配网工具经 SSH 读取该文件。
+
+```sh
+umask 077
+if [ ! -e "$state/device.token" ]; then
+  (set -C; openssl rand -hex 32 > "$state/device.token")
+fi
+test -s "$state/device.token"
+chmod 600 "$state/device.token"
+```
+
+安装并启动服务。直连服务持续监听 `127.0.0.1:8766`；采集 job 运行至多 185 秒，
+timer 每 25 分钟触发一次。`Restart=on-failure` 只作用于常驻快照服务，失败的
+oneshot 采集会在下一个 timer 周期重试。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now tennis-display-direct.service
+systemctl --user enable --now tennis-display-green-collect.timer
+systemctl --user start tennis-display-green-collect.service
+systemctl --user status tennis-display-direct.service tennis-display-green-collect.service --no-pager
+systemctl --user list-timers tennis-display-green-collect.timer --all
+```
+
+如需在 SSH 退出后保持用户服务，按主机策略启用并核验 linger：
+
+```sh
+loginctl enable-linger "$USER"
+loginctl show-user "$USER" -p Linger
+```
+
+## 4. 接入已有 Nginx 和验证 HTTPS
+
+将 `deploy/tennis-display/nginx-tennis-display.conf` 的 **单个 location** 人工审阅后
+并入现有、已启用 TLS 的 server block。它只代理：
+
+```text
+/tennis-display/v1/snapshot  ->  http://127.0.0.1:8766/v1/snapshot
+```
+
+不要新建裸 HTTP server block，不要让 Python 服务监听 `0.0.0.0`，不要删除或替换
+现有站点的证书设置。此前面板管理的 vhost 目录只是旧部署位置，不是可移植约定；
+先在当前主机确认活动的 Nginx 配置来源，再执行其常规的 `nginx -t` 和 reload 流程。
+Bearer header 必须原样转发，Nginx access/error 日志不得记录 Authorization 值。
+
+下面 Python 健康检查从令牌文件读取值、只输出 HTTP 状态和响应字节数，不会打印
+令牌或快照正文。先针对回环地址运行；成功后把 `url` 改为已验证的公开 HTTPS
+端点并使用相同检查。
+
+```sh
+TENNIS_DISPLAY_STATE_DIR="$state" /usr/bin/python3 - <<'PY'
+import os
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+state = Path(os.environ["TENNIS_DISPLAY_STATE_DIR"])
+token = (state / "device.token").read_text(encoding="ascii").strip()
+request = Request(
+    "http://127.0.0.1:8766/v1/snapshot",
+    headers={"Authorization": f"Bearer {token}"},
+)
+try:
+    with urlopen(request, timeout=12) as response:
+        body = response.read(900)
+        print(f"HTTP {response.status}; {len(body)} bytes")
+except HTTPError as error:
+    print(f"HTTP {error.code} (fresh snapshot may not yet be available)")
+PY
+unset TENNIS_DISPLAY_STATE_DIR
+```
+
+`200` 代表响应恰好是新鲜、校验通过的六行文本；`401` 表示令牌链路不匹配；`503`
+表示没有合格的新鲜快照，应先检查采集，而不是降低新鲜度或移除认证。端点不应响应
+POST；未经 Bearer 的 GET 应返回 `401`。
+
+## 5. 为开发板首次配网或换服务器
+
+已钉扎现有 VPS 的日常换板/首次配网，直接在开发电脑的显示仓库根目录运行：
+
+```sh
+./tools/tennis/provision-existing-vps.sh /dev/cu.usbmodemREPLACE_ME
+```
+
+脚本默认使用 `.local/vps-access/ssh_config` 和 `known_hosts`（或由
+`TENNIS_VPS_ACCESS_DIR` 指向的同类私有目录）进行认证后 SSH，把远端
+`device.token` 定向写入一个本机 `0700` 临时目录、设为 `0600`，调用
+`examples/arduino/Tennis_RLCD_Direct/tools/provision.py`，最后删除临时文件。它不打印
+令牌。按脚本提示输入本地 2.4 GHz Wi-Fi 的 SSID 和密码；密码不会回显。
+
+`provision.py` 只接受 HTTPS endpoint、16–128 字符的设备令牌和 PEM 证书。它经 USB
+以 115200 波特率写入配置，收到 `TENNIS_ACK CONFIG` 才算完成。固件把配置保存在
+开发板自己的 Preferences 中；重新配网会覆盖板上的旧配置。烧录的是
+`examples/arduino/Tennis_RLCD_Direct/Tennis_RLCD_Direct.ino`，板卡和 Arduino 设置见
+仓库根 `README.md`。
+
+验证时屏幕应依次显示连接 Wi-Fi、连接服务器，随后显示六行余场文本；网络或服务
+不可用时应显示“余场数据未取得”，而不是旧的、不确定时效的库存。不要为方便测试
+把 CA 验证关闭。
+
+## 6. 日常检查、故障定位与迁移回退
+
+```sh
+systemctl --user status tennis-monitor.service tennis-wechat-2g.service \
+  tennis-display-direct.service tennis-display-green-collect.service --no-pager
+systemctl --user list-timers tennis-display-green-collect.timer --all
+journalctl --user -u tennis-display-green-collect.service -u tennis-display-direct.service -n 80 --no-pager
+stat -c '%a %U %n' "$state/device.token" "$state/snapshot.json"
+```
+
+常见判断顺序：
+
+1. `tennis-monitor` 不活跃或其 `MainPID` 为 0：先恢复官方微信私有桌面和 monitor；
+   不要让显示服务自己尝试登录微信。
+2. 采集服务超时或报 Tesseract/窗口错误：确认官方客户端仍由本人登录、窗口尺寸和
+   私有 Green 配置经过校准、`chi_sim+eng` 数据可读，以及 `/dev/shm` 可用。不要用
+   历史截图伪装实时结果。
+3. 采集成功但端点 503：检查 `snapshot.json` 的权限、内容和采集时间；服务只接受
+   35 分钟内、恰好六行且小于 900 字节的快照。
+4. 本机 200、公开端点失败：检查 Nginx 的精确 location、header 转发、TLS hostname
+   和防火墙；不要把 8766 暴露到公网。
+5. 板端失败、电脑 HTTPS 成功：再次核验板端保存的 endpoint、公共 CA 文件和 Wi-Fi
+   为 2.4 GHz；用 USB 配网脚本重新下发，不要从串口日志或截图抄录令牌。
+
+迁移前先保留旧主机运行，记录其公开 endpoint、TLS 验证结果和服务状态；在新主机
+完成 monitor、快照、Nginx 和一块测试板的验收后，再让 DNS/反向代理切流。令牌怀疑
+泄露时，在服务器上原子替换 `device.token`、重启直连服务，并通过受信 SSH 重新配
+所有板；旧令牌失效前不要声称回收已完成。关闭显示服务可用：
+
+```sh
+systemctl --user disable --now tennis-display-green-collect.timer tennis-display-direct.service
+```
+
+这会停止显示侧，不会删除微信、monitor、数据库或任何私有登录状态。需要恢复时，
+重新启用 timer 和 direct service；如已删除状态目录，必须先重新创建令牌并重新配板。

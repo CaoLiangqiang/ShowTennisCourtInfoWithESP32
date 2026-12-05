@@ -1,0 +1,31 @@
+<svg width="1200" height="260" viewBox="0 20 600 130" xmlns="http://www.w3.org/2000/svg">
+
+  <desc>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication</desc>
+  <metadata>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication</metadata>
+  <!-- 背景 -->
+  <rect width="600" height="180" fill="#ffffff" stroke="none"/>
+  <!-- 数据帧标注 -->
+  <text x="300" y="50" text-anchor="middle" font-family="Arial" font-size="16" font-weight="bold" fill="#333">数据帧 (Data Frame)</text>
+  <!-- 主框架 -->
+  <rect x="50" y="70" width="500" height="60" fill="none" stroke="#333" stroke-width="2"/>
+  <!-- 各个字段分隔线和填充 -->
+  <!-- 起始位 -->
+  <rect x="50" y="70" width="90" height="60" fill="#e8e8e8" stroke="#333" stroke-width="1"/>
+  <text x="95" y="95" text-anchor="middle" font-family="Arial" font-size="12" font-weight="bold" fill="#333">1 个起始位</text>
+  <text x="95" y="110" text-anchor="middle" font-family="Arial" font-size="10" fill="#666">(Start Bit)</text>
+  <!-- 数据位 -->
+  <rect x="140" y="70" width="260" height="60" fill="#d4d4d4" stroke="#333" stroke-width="1"/>
+  <text x="270" y="95" text-anchor="middle" font-family="Arial" font-size="12" font-weight="bold" fill="#333">5 到 9 个数据位</text>
+  <text x="270" y="110" text-anchor="middle" font-family="Arial" font-size="10" fill="#666">(Data Bits)</text>
+  <!-- 奇偶校验位 -->
+  <rect x="400" y="70" width="75" height="60" fill="#e8e8e8" stroke="#333" stroke-width="1"/>
+  <text x="437.5" y="90" text-anchor="middle" font-family="Arial" font-size="11" font-weight="bold" fill="#333">0 到 1 个</text>
+  <text x="437.5" y="103" text-anchor="middle" font-family="Arial" font-size="11" font-weight="bold" fill="#333">奇偶校验位</text>
+  <text x="437.5" y="116" text-anchor="middle" font-family="Arial" font-size="10" fill="#666">(Parity Bits)</text>
+  <!-- 停止位 -->
+  <rect x="475" y="70" width="75" height="60" fill="#e8e8e8" stroke="#333" stroke-width="1"/>
+  <text x="512.5" y="90" text-anchor="middle" font-family="Arial" font-size="11" font-weight="bold" fill="#333">1 到 2 个</text>
+  <text x="512.5" y="103" text-anchor="middle" font-family="Arial" font-size="11" font-weight="bold" fill="#333">停止位</text>
+  <text x="512.5" y="116" text-anchor="middle" font-family="Arial" font-size="10" fill="#666">(Stop Bits)</text>
+  <!-- Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/UART-Communication -->
+</svg>

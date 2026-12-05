@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the Green Tennis display snapshot every 25 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=25min
+AccuracySec=1min
+Persistent=true
+Unit=tennis-display-green-collect.service
+
+[Install]
+WantedBy=timers.target

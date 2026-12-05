@@ -1,0 +1,42 @@
+<svg width="1200" height="540" viewBox="0 30 600 270" xmlns="http://www.w3.org/2000/svg">
+
+  <desc>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Bluetooth-Communication</desc>
+  <metadata>Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Bluetooth-Communication</metadata>
+  <!-- 背景 -->
+  <rect width="600" height="600" fill="#f8f9fa"/>
+  <!-- 中央设备 -->
+  <rect x="250" y="120" width="100" height="60" rx="8" fill="#e9ecef" stroke="#6c757d" stroke-width="2"/>
+  <text x="300" y="140" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" fill="#343a40">中央设备</text>
+  <text x="300" y="155" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#6c757d">(Central)</text>
+  <text x="300" y="170" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#6c757d">手机/电脑</text>
+  <!-- 外围设备 -->
+  <!-- ESP32 传感器 -->
+  <rect x="50" y="50" width="80" height="50" rx="6" fill="#e9ecef" stroke="#6c757d" stroke-width="1"/>
+  <text x="90" y="70" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#343a40">ESP32</text>
+  <text x="90" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="9" fill="#6c757d">微控制器</text>
+  <!-- 智能手环 -->
+  <rect x="470" y="50" width="80" height="50" rx="6" fill="#e9ecef" stroke="#6c757d" stroke-width="1"/>
+  <text x="510" y="70" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#343a40">智能手环</text>
+  <text x="510" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="9" fill="#6c757d">Peripheral</text>
+  <!-- 温度传感器 -->
+  <rect x="50" y="200" width="80" height="50" rx="6" fill="#e9ecef" stroke="#6c757d" stroke-width="1"/>
+  <text x="90" y="220" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#343a40">温度传感器</text>
+  <text x="90" y="235" text-anchor="middle" font-family="Arial, sans-serif" font-size="9" fill="#6c757d">Peripheral</text>
+  <!-- 蓝牙音响 -->
+  <rect x="470" y="200" width="80" height="50" rx="6" fill="#e9ecef" stroke="#6c757d" stroke-width="1"/>
+  <text x="510" y="220" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#343a40">BLE 信标</text>
+  <text x="510" y="235" text-anchor="middle" font-family="Arial, sans-serif" font-size="9" fill="#6c757d">Peripheral</text>
+  <!-- 连接线 -->
+  <line x1="130" y1="75" x2="250" y2="140" stroke="#6c757d" stroke-width="2" stroke-dasharray="5,5"/>
+  <line x1="470" y1="75" x2="350" y2="140" stroke="#6c757d" stroke-width="2" stroke-dasharray="5,5"/>
+  <line x1="130" y1="225" x2="250" y2="160" stroke="#6c757d" stroke-width="2" stroke-dasharray="5,5"/>
+  <line x1="470" y1="225" x2="350" y2="160" stroke="#6c757d" stroke-width="2" stroke-dasharray="5,5"/>
+  <!-- 标签 -->
+  <!-- <text x="300" y="25" text-anchor="middle" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="#343a40">BLE 设备角色关系</text> -->
+  <text x="90" y="280" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#6c757d">外围设备 (Peripheral)</text>
+  <text x="510" y="280" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#6c757d">外围设备 (Peripheral)</text>
+  <!-- 图例 -->
+  <!-- <line x1="180" y1="280" x2="200" y2="280" stroke="#6c757d" stroke-width="2" stroke-dasharray="5,5"/>
+  <text x="210" y="285" font-family="Arial, sans-serif" font-size="10" fill="#6c757d">BLE 连接</text> -->
+  <!-- Copyright 2026 Waveshare. Author: Wulu. Source: https://docs.waveshare.net/ESP32-Arduino-Tutorials/Bluetooth-Communication -->
+</svg>

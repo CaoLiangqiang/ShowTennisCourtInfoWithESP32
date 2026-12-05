@@ -1,0 +1,16 @@
+[Unit]
+Description=Collect one safe Green Tennis display snapshot
+After=tennis-monitor.service
+Requires=tennis-monitor.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/tennis-display/display.env
+ExecStart=/bin/sh -c 'exec "$${TENNIS_DISPLAY_ROOT:-$$HOME/tennis-display}/deploy/tennis-display/run-green-collect.sh"'
+TimeoutStartSec=185s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1

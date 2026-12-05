@@ -1,0 +1,20 @@
+[Unit]
+Description=Read-only local Tennis display snapshot service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/tennis-display/display.env
+ExecStart=/bin/sh -c 'exec "$${TENNIS_DISPLAY_ROOT:-$$HOME/tennis-display}/deploy/tennis-display/run-direct.sh"'
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target
