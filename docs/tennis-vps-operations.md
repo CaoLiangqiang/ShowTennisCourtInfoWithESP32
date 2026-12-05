@@ -9,14 +9,14 @@
 
 ## 1. 边界、组件与文件
 
-数据路径如下。快照服务绝不读取 SQLite、微信会话或截图，只读取原子替换的
-`snapshot.json`；Nginx 只转发同一个 Bearer 请求到本机回环端口。
+数据路径如下。显示服务读取原子更新的快照文件。微信需要重新登录时，服务用官方
+Linux 微信窗口中的当前登录码响应设备请求。Nginx 转发该 HTTPS 请求到本机回环端口。
 
 ```text
 官方 Linux 微信（本人已登录的私有 X11 桌面）
   └─ tennis-monitor.service
-       └─ collect_green.py（最多 155 秒；OCR 临时文件在 /dev/shm）
-            └─ ~/.local/state/tennis-direct/snapshot.json
+       └─ collect_calendar.py（OCR 临时文件在 /dev/shm）
+            └─ ~/.local/state/tennis-direct/calendar-grids.json
                  └─ tennis-display-direct.service（127.0.0.1:8766）
                       └─ 已启用 TLS 的 Nginx
                            └─ https://<public-host>/tennis-display/v1/snapshot
@@ -30,6 +30,7 @@
 | `~/.config/tennis/`、微信私有桌面目录、SQLite | 已授权登录、会话配置和运行数据 | 不可以 |
 | `~/.local/state/tennis-direct/device.token` | 屏幕的只读 Bearer 令牌，文件权限必须为 `0600` | 不可以 |
 | `~/.local/state/tennis-direct/snapshot.json` | 最新安全的六行显示文本 | 不提交；状态文件 |
+| `~/.local/state/tennis-direct/calendar.json`、`calendar-grids.json` | 日历观察及可核实的预约网格 | 不提交；状态文件 |
 | `deploy/tennis-display/` | 无凭据的 service、timer、Nginx location 和环境变量样例 | 可以 |
 | `deploy/tennis-display/access/` | 可提交的 `ssh_config.example`、`endpoint.txt.example` 等无真实元数据样例 | 可以；不得替换为真实地址、主机指纹或证书 |
 | `.local/vps-access/` | 从私有 sidecar 解出的实际 SSH 配置、已钉扎主机公钥、公开 TLS 证书及 endpoint | 不可以；必须被 Git 忽略，禁止转发或打包提交 |
@@ -76,6 +77,52 @@
    若端点使用非 443 端口，按 URL 的实际主机和端口调整上面命令。sidecar 中的
    `certificate.pem` 必须是能验证该端点的公开信任链/锚；不能以 `-k`、
    `setInsecure()` 或未校验的叶证书替代它。
+
+### 用 macOS 钥匙串登录 VPS
+
+这台 Mac 配置完成后可在任意目录运行以下命令。
+
+```sh
+ssh tennis-vps
+```
+
+换一台 Mac 时，为它单独生成一把 Ed25519 密钥。按终端提示为私钥设置口令，用
+macOS 自带的 `ssh-add` 把口令存进登录钥匙串。将 `.pub` 公钥行登记到 VPS 目标
+账户的 `~/.ssh/authorized_keys`。首次登记可沿用上面的已验证 SSH 配置和已有登录权限。
+
+```sh
+/usr/bin/ssh-keygen -t ed25519 -a 64 -C tennis-vps-mac -f ~/.ssh/id_ed25519_tennis_vps
+/usr/bin/ssh-add --apple-use-keychain ~/.ssh/id_ed25519_tennis_vps
+```
+
+把经核对的主机公钥保存在 Mac 的 `~/.ssh/known_hosts_tennis_vps`，保留其中的
+`tennis-vps` 主机别名。在 `~/.ssh/config` 写入下列配置，把地址和账户换成现有
+部署的值。私钥留在 Mac 的 `~/.ssh`，使用 `0600` 权限；登录口令由钥匙串保管。
+
+```sshconfig
+Host tennis-vps
+    HostName <vps-host>
+    User <vps-user>
+    HostKeyAlias tennis-vps
+    UserKnownHostsFile ~/.ssh/known_hosts_tennis_vps
+    StrictHostKeyChecking yes
+    IdentityFile ~/.ssh/id_ed25519_tennis_vps
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    UseKeychain yes
+    PreferredAuthentications publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+```
+
+用下面的命令发起一条新连接。认证成功会返回 `TENNIS_VPS_OK`。
+
+```sh
+/usr/bin/ssh -S none -o BatchMode=yes tennis-vps 'printf "%s\n" TENNIS_VPS_OK'
+```
+
+2026-12-06 在 Mac 上分别用初始无身份的临时 SSH agent 和禁用 agent 的新连接
+完成验证。两次均通过公钥认证，证明系统能从钥匙串解锁加密私钥，无需输入 VPS 密码。
 
 ### 从头重建
 
@@ -310,3 +357,36 @@ systemctl --user disable --now tennis-display-green-collect.timer tennis-display
 
 这会停止显示侧，不会删除微信、monitor、数据库或任何私有登录状态。需要恢复时，
 重新启用 timer 和 direct service；如已删除状态目录，必须先重新创建令牌并重新配板。
+
+## 7. 绿茵实时日历
+
+在显示服务环境文件中设为 `TENNIS_DISPLAY_CALENDAR=1` 和 `TENNIS_DISPLAY_WECHAT_RECOVERY=1`，并使用本仓库的 `run-direct.sh`、`run-green-collect.sh` 和对应 systemd 单元。日历 API 可用 `serve_snapshot.py --calendar` 指向与 `snapshot.json` 同目录的 `calendar.json`。Nginx 转发 `X-Tennis-Display` 和 `X-Tennis-Calendar`，对外仍使用现有的 HTTPS 快照路径和设备凭据。 [反向代理示例](../deploy/tennis-display/nginx-tennis-display.conf)
+
+`collect_calendar.py` 调用 Tennis 的现有只读采集器，从上海当地今天查到第二个周日。每次进入场馆后最多查两个连续日期，把可核实的预约格逐日写入同目录的 `calendar-grids.json`。请求 `X-Tennis-Calendar: 2,18,20` 会按同一天内 `18:00–20:00` 的区间生成 `TENNIS_CAL2`，其他区间也使用同一份缓存。`X-Tennis-Calendar: 1` 和次日早场六行快照继续提供给旧终端。日期已过、时段已开始或采集过期的结果会撤下，尚未采到的日期保留空格。
+
+迁移 VPS 时，用私有迁移包里的 Green 采集器和 410×776 示例配置。校准日期栏后，在部署配置里启用 `navigation.date_scroll.enabled`。当前窗口使用日期栏内的 `[205, 590]` 作为滚动点，单次找日期最多滚动 12 次。`navigation.return_title_ocr_rect` 用于在翻页后复核场馆名，日期点击前仍会复核场馆地址。
+
+`Tennis_RLCD_Direct` 一次监控一个当天内的连续时段，起止时间按整点设置，结束时间
+最晚为 `24:00`。串口命令 `TENNIS_CAL_STATUS` 可核对设置页的草稿时间，或日历页
+的已保存时段、所选日期、图标状态和 `CAP` 时间。
+
+| 页面 | 短按 KEY | 长按 KEY 约 0.7 秒 |
+| --- | --- | --- |
+| `CAL` | 选中下一天，最后一天之后回到今天。 | 进入开始时间设置。 |
+| `START` | 开始时间加一小时。 | 确认开始时间，进入结束时间设置。 |
+| `END` | 在开始时间之后调整结束时间。 | 保存并返回日历。 |
+
+### 2026-12-06 实机验收
+
+- 新版接口已部署，Arduino 固件已烧录并通过回读校验。实机确认短按移动日期，长按进入时间设置，保存后回到 `CAL`。
+- 开发板保存 `18:00–20:00`，硬重启后自动恢复同一时段，并经 Wi-Fi 直连 VPS 重新取得余场。
+- 本轮 `TENNIS_CAL2` 通过公开 HTTPS 接口返回 4 条记录，与重启后的板端串口状态和 `CAP` 逐项一致。每条都确认有同一片场地覆盖整个时段。
+
+| 场地日期 | 界面图标 | `CAP`（北京时间） |
+| --- | --- | --- |
+| 12/07 | 球拍＋球 | 12/06 00:09:04 |
+| 12/08 | 球拍＋球 | 12/06 00:09:49 |
+| 12/09 | 球拍＋球 | 12/06 00:10:19 |
+| 12/10 | 球拍＋球 | 12/06 00:11:22 |
+
+12/06 和 12/11–12/13 本轮缺少可核实的预约记录，格子只显示日期。

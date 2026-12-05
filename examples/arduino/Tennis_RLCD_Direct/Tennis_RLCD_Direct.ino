@@ -1,5 +1,7 @@
 #include <Arduino.h>
+#include <atomic>
 #include <esp_heap_caps.h>
+#include <freertos/task.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -7,6 +9,7 @@
 
 #include "display_bsp.h"
 #include "src/app_bsp/lvgl_bsp.h"
+#include "src/CalendarView.h"
 
 extern "C" {
 LV_FONT_DECLARE(rlcd_chinese_20)
@@ -16,6 +19,7 @@ namespace {
 
 constexpr int kScreenWidth = 400;
 constexpr int kScreenHeight = 300;
+constexpr int kKeyPin = 18;
 constexpr int kQrArea = 240;
 constexpr int kQuietModules = 4;
 constexpr size_t kMaxConfigBytes = 3000;
@@ -31,8 +35,11 @@ constexpr uint32_t kNormalPollIntervalMs = 15000;
 constexpr uint32_t kRecoveryPollIntervalMs = 4000;
 constexpr uint32_t kHttpTimeoutMs = 8000;
 constexpr uint32_t kBodyIdleTimeoutMs = 750;
+constexpr uint32_t kKeyDebounceMs = 25;
+constexpr uint32_t kKeyHoldMs = 700;
 constexpr char kPreferencesNamespace[] = "tennis";
 constexpr char kPreferencesKey[] = "packed";
+constexpr char kRangeKey[] = "timeRange";
 
 static DisplayPort rlcd(12, 11, 5, 40, 41, kScreenWidth, kScreenHeight);
 static Preferences preferences;
@@ -50,6 +57,14 @@ enum class UiState {
   Data,
 };
 enum class RxMode { Line, DiscardLine, ConfigFrame };
+enum class RangePage { Calendar, Start, End };
+
+struct TimeRange {
+  uint8_t start;
+  uint8_t end;
+
+  bool valid() const { return start < end && end <= 24; }
+};
 
 struct Config {
   char *ssid = nullptr;
@@ -59,8 +74,20 @@ struct Config {
   char *caCert = nullptr;
 };
 
+struct SnapshotPoll {
+  char credentials[kMaxConfigBytes + 1];
+  uint32_t timeoutMs;
+  uint32_t networkGeneration;
+  TimeRange range;
+  int status;
+  const char *error;
+  bool oversizedResponse;
+  size_t length;
+  uint8_t body[kMaxResponseBytes];
+};
+
 static UiState uiState = UiState::WaitingConfig;
-static bool hasData = false;
+static bool hasCalendar = false;
 static bool configLoaded = false;
 static bool wifiStarted = false;
 static bool wasConnected = false;
@@ -68,14 +95,24 @@ static bool pendingImmediatePoll = false;
 static uint32_t wifiAttemptAt = 0;
 static uint32_t wifiRetryAt = 0;
 static uint32_t lastPollAt = 0;
-static uint32_t responseHash = 0;
-static size_t responseLength = 0;
+static TaskHandle_t snapshotTask = nullptr;
+static SnapshotPoll snapshotPoll = {};
+static std::atomic<bool> snapshotReady{false};
+static bool snapshotInFlight = false;
+static uint32_t networkGeneration = 0;
+static uint32_t calendarHash = 0;
+static size_t calendarLength = 0;
+static tennis_calendar::Snapshot calendarSnapshot = {};
+static int focusedOffset = -1;
+static char previousRangeDate[11] = {};
+static TimeRange monitoredRange = {};
+static TimeRange draftRange = {6, 7};
+static RangePage rangePage = RangePage::Start;
+static bool rangeSaveError = false;
 
 static Config config;
 static char packedConfig[kMaxConfigBytes + 1] = {};
 static char configValidation[kMaxConfigBytes + 1] = {};
-static char responseText[kMaxResponseBytes + 1] = {};
-static char *responseFields[6] = {};
 static uint8_t qrRows[kMaxQrFrameBytes] = {};
 static uint16_t *qrPixels = nullptr;
 static int qrModules = 0;
@@ -130,25 +167,6 @@ static void addLabel(const char *text, int x, int y, int width,
   lv_label_set_text(label, text);
 }
 
-static void drawDataPage() {
-  preparePage();
-  drawBar(0, 38);
-  addLabel("网球余场", 16, 8, 160, LV_TEXT_ALIGN_LEFT, true);
-  addLabel("Wi-Fi 直连", 220, 8, 164, LV_TEXT_ALIGN_RIGHT, true);
-
-  addLabel(responseFields[0], 16, 53, 248);
-  addLabel(responseFields[5], 272, 53, 112, LV_TEXT_ALIGN_RIGHT);
-  drawBar(86, 1);
-
-  addLabel(responseFields[1], 16, 101, 368);
-  addLabel(responseFields[2], 16, 137, 180);
-  addLabel(responseFields[3], 204, 137, 180, LV_TEXT_ALIGN_RIGHT);
-  drawBar(174, 1);
-
-  addLabel(responseFields[4], 16, 190, 368);
-  addLabel("Wi-Fi 直连 HTTPS 快照", 16, 232, 368);
-}
-
 static const char *waitingMessage() {
   switch (uiState) {
     case UiState::WaitingConfig:
@@ -177,6 +195,9 @@ static void drawWaitingPage() {
   addLabel("Wi-Fi 直连", 244, 8, 140, LV_TEXT_ALIGN_RIGHT, true);
   addLabel(waitingMessage(), 16, 86, 368);
   addLabel("Wi-Fi 直连 HTTPS 快照", 16, 232, 368);
+  if (configLoaded && monitoredRange.valid()) {
+    addLabel("HOLD SET", 220, 274, 164, LV_TEXT_ALIGN_RIGHT);
+  }
 }
 
 static void drawQrPage() {
@@ -195,8 +216,11 @@ static void redrawLocked() {
   lv_obj_clean(page);
   if (qrPixels != nullptr) {
     drawQrPage();
-  } else if (hasData) {
-    drawDataPage();
+  } else if (configLoaded && rangePage != RangePage::Calendar) {
+    tennis_calendar::drawSettings(page, draftRange.start, draftRange.end,
+                                  rangePage == RangePage::End, rangeSaveError);
+  } else if (hasCalendar) {
+    tennis_calendar::draw(page, calendarSnapshot, focusedOffset);
   } else {
     drawWaitingPage();
   }
@@ -210,12 +234,11 @@ static void redraw() {
   }
 }
 
-static void clearData() {
-  memset(responseText, 0, sizeof(responseText));
-  memset(responseFields, 0, sizeof(responseFields));
-  hasData = false;
-  responseHash = 0;
-  responseLength = 0;
+static void clearCalendarData() {
+  calendarSnapshot = tennis_calendar::Snapshot{};
+  hasCalendar = false;
+  calendarHash = 0;
+  calendarLength = 0;
 }
 
 static void clearQrLocked() {
@@ -249,10 +272,10 @@ static void clearQr(bool redrawPage = true) {
 }
 
 static void setUiState(UiState state, bool eraseData = false) {
-  const bool needsRedraw = (!hasData && uiState != state) || (eraseData && hasData);
+  const bool needsRedraw = (!hasCalendar && uiState != state) || (eraseData && hasCalendar);
   uiState = state;
   if (eraseData) {
-    clearData();
+    clearCalendarData();
   }
   if (needsRedraw && page != nullptr) {
     redraw();
@@ -399,6 +422,18 @@ static bool loadSavedConfig() {
   return true;
 }
 
+static void loadSavedRange() {
+  if (!preferences.isKey(kRangeKey)) {
+    return;
+  }
+  const uint16_t packedRange = preferences.getUShort(kRangeKey);
+  const TimeRange saved = {static_cast<uint8_t>(packedRange >> 8), static_cast<uint8_t>(packedRange)};
+  if (saved.valid()) {
+    monitoredRange = saved;
+    rangePage = RangePage::Calendar;
+  }
+}
+
 static bool saveConfigFrame() {
   if (configExpectedBytes == 0 || configExpectedBytes > kMaxConfigBytes) {
     return false;
@@ -442,46 +477,33 @@ static uint32_t hashResponse(const uint8_t *body, size_t length) {
   return hash;
 }
 
-static bool installResponse(const uint8_t *body, size_t length, bool *changed) {
+static bool installCalendarResponse(const uint8_t *body, size_t length, bool *changed) {
   *changed = false;
-  if (length == 0 || length > kMaxResponseBytes || !validUtf8(body, length, true)) {
-    return false;
-  }
-  size_t effectiveLength = length;
-  if (body[effectiveLength - 1] == '\n') {
-    --effectiveLength;
-  }
-  if (effectiveLength == 0 || body[effectiveLength - 1] == '\n') {
-    return false;
-  }
-  uint8_t candidate[kMaxResponseBytes + 1] = {};
-  memcpy(candidate, body, effectiveLength);
-  char *field = reinterpret_cast<char *>(candidate);
-  for (int i = 0; i < 5; ++i) {
-    char *newline = strchr(field, '\n');
-    if (newline == nullptr || newline == field) {
-      return false;
-    }
-    *newline = 0;
-    field = newline + 1;
-  }
-  if (*field == 0 || strchr(field, '\n') != nullptr) {
+  tennis_calendar::Snapshot candidate = {};
+  if (!tennis_calendar::parsePayload(body, length, &candidate) ||
+      candidate.startHour != monitoredRange.start || candidate.endHour != monitoredRange.end) {
     return false;
   }
   const uint32_t hash = hashResponse(body, length);
-  if (hasData && responseLength == length && responseHash == hash) {
+  if (hasCalendar && calendarLength == length && calendarHash == hash) {
     return true;
   }
-  memcpy(responseText, candidate, effectiveLength + 1);
-  field = responseText;
-  for (int i = 0; i < 5; ++i) {
-    responseFields[i] = field;
-    field += strlen(field) + 1;
+  char previousFocusDate[11] = {};
+  if (hasCalendar && focusedOffset >= 0) {
+    tennis_calendar::dateForOffset(calendarSnapshot, focusedOffset, previousFocusDate,
+                                   sizeof(previousFocusDate));
+  } else if (previousRangeDate[0] != 0) {
+    memcpy(previousFocusDate, previousRangeDate, sizeof(previousFocusDate));
   }
-  responseFields[5] = field;
-  hasData = true;
-  responseHash = hash;
-  responseLength = length;
+  calendarSnapshot = candidate;
+  hasCalendar = true;
+  calendarHash = hash;
+  calendarLength = length;
+  focusedOffset = tennis_calendar::focusForDate(calendarSnapshot, previousFocusDate);
+  focusedOffset = tennis_calendar::normalizeFocus(calendarSnapshot, focusedOffset);
+  if (focusedOffset >= 0) {
+    previousRangeDate[0] = 0;
+  }
   *changed = true;
   return true;
 }
@@ -566,7 +588,7 @@ static bool installQrResponse(const uint8_t *body, size_t length) {
     heap_caps_free(newPixels);
     return false;
   }
-  clearData();
+  clearCalendarData();
   clearQrLocked();
   memcpy(qrRows, frame, frameLength);
   qrModules = static_cast<int>(modules);
@@ -624,58 +646,52 @@ static uint32_t currentHttpTimeoutMs() {
   return remaining > 250 ? min(kHttpTimeoutMs, remaining - 250) : 1;
 }
 
-static void pollEndpoint() {
-  if (!hasData && qrPixels == nullptr) {
-    setUiState(UiState::ConnectingServer);
-  }
-  const uint32_t requestTimeoutMs = currentHttpTimeoutMs();
+static void fetchSnapshot(SnapshotPoll &poll) {
+  const char *endpoint = poll.credentials;
+  const char *token = endpoint + strlen(endpoint) + 1;
+  const char *certificate = token + strlen(token) + 1;
   WiFiClientSecure client;
-  client.setCACert(config.caCert);
-  client.setTimeout(requestTimeoutMs);
+  client.setCACert(certificate);
+  client.setTimeout(poll.timeoutMs);
+  client.setHandshakeTimeout((poll.timeoutMs + 999) / 1000);
 
   HTTPClient http;
   http.useHTTP10(true);
-  http.setConnectTimeout(requestTimeoutMs);
-  http.setTimeout(requestTimeoutMs);
-  if (!http.begin(client, config.endpoint)) {
-    printError("HTTPS_BEGIN");
-    showRecoveryState(UiState::NoData);
+  http.setConnectTimeout(poll.timeoutMs);
+  http.setTimeout(poll.timeoutMs);
+  if (!http.begin(client, endpoint)) {
+    poll.error = "HTTPS_BEGIN";
     return;
   }
-  http.addHeader("Authorization", String("Bearer ") + config.bearerToken);
+  http.addHeader("Authorization", String("Bearer ") + token);
   http.addHeader("X-Tennis-Display", "1");
-  const int status = http.GET();
-  if (status <= 0) {
-    printError("HTTPS_REQUEST");
-    http.end();
-    showRecoveryState(UiState::NoData);
-    return;
+  char calendarHeader[8];
+  snprintf(calendarHeader, sizeof(calendarHeader), "2,%02u,%02u", poll.range.start, poll.range.end);
+  http.addHeader("X-Tennis-Calendar", calendarHeader);
+  poll.status = http.GET();
+  if (poll.status <= 0) {
+    poll.error = "HTTPS_REQUEST";
   }
-  Serial.print("TENNIS_HTTP ");
-  Serial.println(status);
-  if (status != HTTP_CODE_OK) {
+  if (poll.status != HTTP_CODE_OK) {
     http.end();
-    showRecoveryState(UiState::Unavailable);
     return;
   }
 
   const int contentLength = http.getSize();
-  if (contentLength > static_cast<int>(kMaxResponseBytes)) {
-    printError("HTTP_BODY_SIZE");
+  if (contentLength > static_cast<int>(sizeof(poll.body))) {
+    poll.oversizedResponse = true;
+    poll.error = "HTTP_BODY_SIZE";
     http.end();
-    showRecoveryState(UiState::Unavailable);
     return;
   }
 
   WiFiClient *stream = http.getStreamPtr();
-  uint8_t body[kMaxResponseBytes] = {};
-  size_t received = 0;
   uint32_t lastByteAt = millis();
   bool tooLarge = false;
   bool complete = false;
   while (!tooLarge && !complete) {
     while (stream->available() > 0) {
-      if (received == kMaxResponseBytes) {
+      if (poll.length == sizeof(poll.body)) {
         tooLarge = true;
         break;
       }
@@ -683,14 +699,14 @@ static void pollEndpoint() {
       if (byte < 0) {
         break;
       }
-      body[received++] = static_cast<uint8_t>(byte);
+      poll.body[poll.length++] = static_cast<uint8_t>(byte);
       lastByteAt = millis();
     }
-    if (contentLength >= 0 && received == static_cast<size_t>(contentLength)) {
+    if (contentLength >= 0 && poll.length == static_cast<size_t>(contentLength)) {
       complete = true;
       break;
     }
-    if (millis() - lastByteAt >= min(kBodyIdleTimeoutMs, requestTimeoutMs)) {
+    if (millis() - lastByteAt >= min(kBodyIdleTimeoutMs, poll.timeoutMs)) {
       complete = contentLength < 0;
       break;
     }
@@ -699,14 +715,56 @@ static void pollEndpoint() {
   http.end();
 
   if (tooLarge || !complete) {
-    printError(tooLarge ? "HTTP_BODY_SIZE" : "HTTP_BODY_TIMEOUT");
-    showRecoveryState(UiState::NoData);
+    poll.error = tooLarge ? "HTTP_BODY_SIZE" : "HTTP_BODY_TIMEOUT";
+  }
+}
+
+static void fetchSnapshots(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    fetchSnapshot(snapshotPoll);
+    memset(snapshotPoll.credentials, 0, sizeof(snapshotPoll.credentials));
+    snapshotReady.store(true, std::memory_order_release);
+  }
+}
+
+static void applySnapshot(const SnapshotPoll &poll) {
+  if (poll.status > 0) {
+    Serial.print("TENNIS_HTTP ");
+    Serial.println(poll.status);
+  }
+  if (poll.error != nullptr || poll.status != HTTP_CODE_OK) {
+    if (poll.error != nullptr) {
+      printError(poll.error);
+    }
+    const bool unavailable = poll.oversizedResponse || (poll.status > 0 && poll.status != HTTP_CODE_OK);
+    showRecoveryState(unavailable ? UiState::Unavailable : UiState::NoData);
     return;
   }
+  const uint8_t *body = poll.body;
+  const size_t received = poll.length;
   if (received >= 10 && memcmp(body, "TENNIS_QR ", 10) == 0) {
     if (!installQrResponse(body, received)) {
       printError("QR_PAYLOAD");
       showRecoveryState(UiState::Unavailable);
+    }
+    return;
+  }
+  constexpr char kCalendarPrefix[] = "TENNIS_CAL2\n";
+  if (received >= sizeof(kCalendarPrefix) - 1 &&
+      memcmp(body, kCalendarPrefix, sizeof(kCalendarPrefix) - 1) == 0) {
+    bool changed = false;
+    if (!installCalendarResponse(body, received, &changed)) {
+      printError("CAL_PAYLOAD");
+      showRecoveryState(UiState::Unavailable);
+      return;
+    }
+    const bool hadQr = qrPixels != nullptr;
+    clearQr(false);
+    const bool needsRedraw = changed || hadQr || uiState != UiState::Data;
+    uiState = UiState::Data;
+    if (needsRedraw) {
+      redraw();
     }
     return;
   }
@@ -722,19 +780,8 @@ static void pollEndpoint() {
     showRecoveryState(UiState::Unavailable);
     return;
   }
-  bool changed = false;
-  if (!installResponse(body, received, &changed)) {
-    printError("HTTP_BODY_FORMAT");
-    showRecoveryState(UiState::Unavailable);
-    return;
-  }
-  const bool hadQr = qrPixels != nullptr;
-  clearQr(false);
-  const bool needsRedraw = changed || hadQr || uiState != UiState::Data;
-  uiState = UiState::Data;
-  if (needsRedraw) {
-    redraw();
-  }
+  printError("HTTP_BODY_FORMAT");
+  showRecoveryState(UiState::Unavailable);
 }
 
 static void serviceNetwork() {
@@ -742,9 +789,18 @@ static void serviceNetwork() {
     return;
   }
   const uint32_t now = millis();
-  if (WiFi.status() != WL_CONNECTED) {
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (snapshotReady.exchange(false, std::memory_order_acquire)) {
+    snapshotInFlight = false;
+    if (connected && snapshotPoll.networkGeneration == networkGeneration) {
+      applySnapshot(snapshotPoll);
+    }
+    memset(snapshotPoll.body, 0, sizeof(snapshotPoll.body));
+  }
+  if (!connected) {
     if (wasConnected) {
       wasConnected = false;
+      ++networkGeneration;
       pendingImmediatePoll = false;
       clearQr(false);
       setUiState(UiState::ConnectingWiFi, true);
@@ -766,17 +822,152 @@ static void serviceNetwork() {
     pendingImmediatePoll = true;
     configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org");
   }
-  const uint32_t pollInterval = (qrPixels != nullptr || !hasData) ?
+  const uint32_t pollInterval = (qrPixels != nullptr || !hasCalendar) ?
       kRecoveryPollIntervalMs : kNormalPollIntervalMs;
-  if (pendingImmediatePoll || now - lastPollAt >= pollInterval) {
+  if (snapshotTask != nullptr && monitoredRange.valid() && !snapshotInFlight &&
+      (pendingImmediatePoll || now - lastPollAt >= pollInterval)) {
     pendingImmediatePoll = false;
     lastPollAt = now;
-    pollEndpoint();
+    if (!hasCalendar && qrPixels == nullptr) {
+      setUiState(UiState::ConnectingServer);
+    }
+    // These three parsed fields occupy adjacent bytes in packedConfig. The
+    // worker receives a private copy so USB provisioning can replace it safely.
+    const size_t credentialsSize = config.caCert - config.endpoint + strlen(config.caCert) + 1;
+    memcpy(snapshotPoll.credentials, config.endpoint, credentialsSize);
+    snapshotPoll.timeoutMs = currentHttpTimeoutMs();
+    snapshotPoll.networkGeneration = networkGeneration;
+    snapshotPoll.range = monitoredRange;
+    snapshotPoll.status = 0;
+    snapshotPoll.error = nullptr;
+    snapshotPoll.oversizedResponse = false;
+    snapshotPoll.length = 0;
+    snapshotInFlight = true;
+    xTaskNotifyGive(snapshotTask);
+  }
+}
+
+static void printCalendarStatus() {
+  if (rangePage != RangePage::Calendar) {
+    Serial.printf("TENNIS_RANGE %s %02u %02u%s\n", rangePage == RangePage::Start ? "START" : "END",
+                  draftRange.start, draftRange.end, rangeSaveError ? " SAVE_ERR" : "");
+  }
+  if (!hasCalendar) {
+    Serial.println("TENNIS_CAL_STATUS NO_CAL");
+    return;
+  }
+  char capturedAt[20] = {};
+  tennis_calendar::captureForOffset(calendarSnapshot, focusedOffset, capturedAt, sizeof(capturedAt));
+  char focusedDate[11] = "-";
+  if (focusedOffset >= 0) {
+    tennis_calendar::dateForOffset(calendarSnapshot, focusedOffset, focusedDate, sizeof(focusedDate));
+  }
+  Serial.printf("TENNIS_CAL_STATUS RANGE %02u %02u OFF %d DATE %s CAP %s\n",
+                monitoredRange.start, monitoredRange.end, focusedOffset, focusedDate, capturedAt);
+  static constexpr char kMarks[] = "UFHN";
+  for (int offset = 0; offset < tennis_calendar::kCalendarDays; ++offset) {
+    const auto &entry = calendarSnapshot.days[offset];
+    if (entry.capturedAt[0] == 0) {
+      continue;
+    }
+    Serial.printf("TENNIS_CAL_ENTRY %d %c %s\n", offset, kMarks[static_cast<uint8_t>(entry.mark)],
+                  entry.capturedAt);
+  }
+}
+
+static void tapKey() {
+  if (!configLoaded || qrPixels != nullptr) {
+    return;
+  }
+  if (rangePage == RangePage::Start) {
+    draftRange.start = (draftRange.start + 1) % 24;
+    if (draftRange.end <= draftRange.start) {
+      draftRange.end = draftRange.start + 1;
+    }
+  } else if (rangePage == RangePage::End) {
+    draftRange.end = draftRange.end < 24 ? draftRange.end + 1 : draftRange.start + 1;
+    rangeSaveError = false;
+  } else if (hasCalendar) {
+    const int nextOffset = tennis_calendar::nextFocus(calendarSnapshot, focusedOffset);
+    if (nextOffset == focusedOffset) {
+      return;
+    }
+    focusedOffset = nextOffset;
+  } else {
+    return;
+  }
+  redraw();
+}
+
+static void holdKey() {
+  if (!configLoaded || qrPixels != nullptr) {
+    return;
+  }
+  if (rangePage == RangePage::Calendar) {
+    draftRange = monitoredRange;
+    rangePage = RangePage::Start;
+  } else if (rangePage == RangePage::Start) {
+    rangePage = RangePage::End;
+  } else {
+    if (draftRange.start != monitoredRange.start || draftRange.end != monitoredRange.end) {
+      const uint16_t packedRange = (static_cast<uint16_t>(draftRange.start) << 8) | draftRange.end;
+      if (!draftRange.valid() || preferences.putUShort(kRangeKey, packedRange) != sizeof(packedRange) ||
+          preferences.getUShort(kRangeKey) != packedRange) {
+        rangeSaveError = true;
+        redraw();
+        return;
+      }
+      if (hasCalendar && focusedOffset >= 0) {
+        tennis_calendar::dateForOffset(calendarSnapshot, focusedOffset, previousRangeDate,
+                                       sizeof(previousRangeDate));
+      }
+      monitoredRange = draftRange;
+      ++networkGeneration;
+      pendingImmediatePoll = true;
+      clearCalendarData();
+      uiState = WiFi.status() == WL_CONNECTED ? UiState::ConnectingServer : UiState::ConnectingWiFi;
+    }
+    rangePage = RangePage::Calendar;
+  }
+  rangeSaveError = false;
+  redraw();
+}
+
+static void serviceKey() {
+  static bool rawPressed = false;
+  static bool stablePressed = false;
+  static bool longHandled = false;
+  static uint32_t changedAt = 0;
+  static uint32_t pressedAt = 0;
+
+  const uint32_t now = millis();
+  const bool isPressed = digitalRead(kKeyPin) == LOW;
+  if (isPressed != rawPressed) {
+    rawPressed = isPressed;
+    changedAt = now;
+  }
+  if (rawPressed != stablePressed && now - changedAt >= kKeyDebounceMs) {
+    stablePressed = rawPressed;
+    if (stablePressed) {
+      pressedAt = changedAt;
+      longHandled = false;
+    } else if (!longHandled) {
+      if (changedAt - pressedAt >= kKeyHoldMs) {
+        holdKey();
+      } else {
+        tapKey();
+      }
+    }
+  }
+  if (stablePressed && rawPressed && !longHandled && now - pressedAt >= kKeyHoldMs) {
+    longHandled = true;
+    holdKey();
   }
 }
 
 static void handleConfigFrame() {
   if (saveConfigFrame()) {
+    ++networkGeneration;
     memset(configFrame, 0, sizeof(configFrame));
     WiFi.disconnect(false, false);
     wifiStarted = false;
@@ -802,7 +993,7 @@ static void handleLine() {
       Serial.println("TENNIS_INFO WIFI_CONNECTING");
     } else if (qrPixels != nullptr) {
       Serial.println("TENNIS_INFO QR");
-    } else if (hasData) {
+    } else if (hasCalendar) {
       Serial.println("TENNIS_INFO DATA_OK");
     } else if (uiState == UiState::WaitLogin) {
       Serial.println("TENNIS_INFO WAIT_LOGIN");
@@ -813,6 +1004,10 @@ static void handleLine() {
     } else {
       Serial.println("TENNIS_INFO NO_DATA");
     }
+    return;
+  }
+  if (strcmp(line, "TENNIS_CAL_STATUS") == 0) {
+    printCalendarStatus();
     return;
   }
   constexpr char kConfigPrefix[] = "TENNIS_CONFIG ";
@@ -895,8 +1090,13 @@ static void expireQr() {
 void setup() {
   Serial.setRxBufferSize(kMaxConfigBytes + kMaxCommandBytes + 64);
   Serial.begin(115200);
+  pinMode(kKeyPin, INPUT_PULLUP);
+  if (xTaskCreate(fetchSnapshots, "snapshot", 10 * 1024, nullptr, 1, &snapshotTask) != pdPASS) {
+    printError("HTTPS_TASK");
+  }
   rlcd.RLCD_Init();
   Lvgl_PortInit(kScreenWidth, kScreenHeight, flushDisplay);
+  tennis_calendar::initializeIcons();
   if (Lvgl_lock(-1)) {
     page = lv_screen_active();
     redrawLocked();
@@ -904,6 +1104,7 @@ void setup() {
   }
 
   preferences.begin(kPreferencesNamespace, false);
+  loadSavedRange();
   if (loadSavedConfig()) {
     beginWiFi();
   }
@@ -914,6 +1115,7 @@ void loop() {
   expireSerialFrame();
   expireQr();
   consumeSerial();
+  serviceKey();
   expireSerialFrame();
   expireQr();
   serviceNetwork();

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Capture one current Green Tennis observation through the existing monitor.
+# Capture current Green Tennis observations through the existing monitor.
 set -eu
 
 display_root=${TENNIS_DISPLAY_ROOT:-"$HOME/tennis-display"}
@@ -18,10 +18,15 @@ case "$state_dir" in /*) ;; *) die "TENNIS_DISPLAY_STATE_DIR must be an absolute
 [ -x "$python" ] || die "Python interpreter is not executable: $python"
 [ -d "$monitor_project" ] || die "TENNIS_MONITOR_PROJECT does not exist"
 [ -f "$monitor_project/.venv/bin/python" ] || die "monitor virtualenv is missing"
-[ -f "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/collect_green.py" ] ||
-    die "collect_green.py is missing below TENNIS_DISPLAY_ROOT"
+case "${TENNIS_DISPLAY_CALENDAR:-0}" in
+    0) collector=collect_green.py ;;
+    1) collector=collect_calendar.py ;;
+    *) die "TENNIS_DISPLAY_CALENDAR must be 0 or 1" ;;
+esac
+[ -f "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/$collector" ] ||
+    die "$collector is missing below TENNIS_DISPLAY_ROOT"
 
-exec "$python" "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/collect_green.py" \
+exec "$python" "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/$collector" \
     --project "$monitor_project" \
     --snapshot "$state_dir/snapshot.json" \
     --timeout 155

@@ -20,8 +20,11 @@ __pycache__/
 *.pfx
 id_rsa
 id_ed25519
+id_ed25519_*
 device.token
 request-header
 snapshot.json
+calendar.json
+calendar-grids.json
 *.sqlite*
 Xauthority

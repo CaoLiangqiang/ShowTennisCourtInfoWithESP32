@@ -23,6 +23,15 @@ case "${TENNIS_DISPLAY_WECHAT_RECOVERY:-0}" in
     *) die "TENNIS_DISPLAY_WECHAT_RECOVERY must be 0 or 1" ;;
 esac
 
+case "${TENNIS_DISPLAY_CALENDAR:-0}" in
+    0) ;;
+    1)
+        [ "${TENNIS_DISPLAY_WECHAT_RECOVERY:-0}" = 1 ] || die "Calendar requires WeChat recovery"
+        set -- "$@" --calendar "$state_dir/calendar.json"
+        ;;
+    *) die "TENNIS_DISPLAY_CALENDAR must be 0 or 1" ;;
+esac
+
 exec "$python" "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/serve_snapshot.py" \
     --snapshot "$state_dir/snapshot.json" \
     --token-file "$state_dir/device.token" \

@@ -30,7 +30,7 @@ def monitor_environment(pid):
     )
 
 
-def capture(project, monitor, day, start, end, timeout):
+def capture(project, monitor, day, start, end, timeout, *, day_end=None):
     config = json.loads(Path(monitor["TENNIS_SOURCE_CONFIG"]).read_text())
     source = next(item for item in config["sources"] if item["venue_id"] == VENUE_ID)
     executable = project / ".venv/bin/python"
@@ -49,7 +49,7 @@ def capture(project, monitor, day, start, end, timeout):
     })
     now = datetime.now(SHANGHAI)
     request = {
-        "rules": {"venue": "绿茵网球中心", "date_start": day, "date_end": day,
+        "rules": {"venue": "绿茵网球中心", "date_start": day, "date_end": day_end or day,
                   "start_min": start, "end_min": end},
         "now": now.isoformat(),
         "requested_at": now.isoformat(),

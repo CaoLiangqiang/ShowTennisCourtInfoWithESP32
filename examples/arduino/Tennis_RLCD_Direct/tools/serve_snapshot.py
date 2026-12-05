@@ -24,6 +24,7 @@ MAX_RESPONSE_BYTES = 899  # The display protocol allows fewer than 900 bytes.
 FRESH_FOR = timedelta(minutes=35)
 SNAPSHOT_PATH = "/v1/snapshot"
 DISPLAY_HEADER = "X-Tennis-Display"
+CALENDAR_HEADER = "X-Tennis-Calendar"
 TEXT = "text/plain; charset=utf-8"
 QR_DISPLAY_LEASE_MS = 12000
 RECOVERY_RETRY_SECONDS = 90
@@ -129,6 +130,9 @@ class DisplayRecovery:
         self.wall_clock = wall_clock
         self.saw_login = False
         self.snapshot_not_before = None
+        # This remains set after a login.  A single new calendar period must
+        # never make older pre-login periods visible again.
+        self.calendar_not_before = None
         self.next_collection_at = 0.0
 
     @staticmethod
@@ -138,40 +142,80 @@ class DisplayRecovery:
         return (f"TENNIS_QR {modules} {QR_DISPLAY_LEASE_MS}\n".encode("ascii") + bits,
                 "application/octet-stream")
 
-    def response(self, snapshot_path):
+    def _state_response(self):
         state, modules, bits = self.login_reader.read()
         now = self.monotonic()
         if state == "login":
             self.saw_login = True
-            return self.qr_response(modules, bits)
+            return self.qr_response(modules, bits), None, now
         if state != "ready":
-            return b"TENNIS_UNAVAILABLE\n", TEXT
+            return (b"TENNIS_UNAVAILABLE\n", TEXT), None, now
 
         current_time = self.wall_clock()
         if self.saw_login:
             self.saw_login = False
             self.snapshot_not_before = current_time
+            self.calendar_not_before = current_time
             self.next_collection_at = now
+        return None, current_time, now
+
+    def _schedule_collection_if_needed(self, now, not_before):
+        if not_before is not None and now >= self.next_collection_at:
+            self.next_collection_at = now + RECOVERY_RETRY_SECONDS
+            self.request_collection()
+
+    def response(self, snapshot_path):
+        immediate, current_time, now = self._state_response()
+        if immediate is not None:
+            return immediate
         try:
             snapshot = load_fresh_snapshot(snapshot_path, now=current_time, not_before=self.snapshot_not_before)
         except SnapshotUnavailable:
-            if self.snapshot_not_before is not None and now >= self.next_collection_at:
-                self.next_collection_at = now + RECOVERY_RETRY_SECONDS
-                self.request_collection()
+            self._schedule_collection_if_needed(now, self.snapshot_not_before)
             return b"TENNIS_WAIT_STOCK\n", TEXT
         self.snapshot_not_before = None
         return snapshot, TEXT
+
+    def calendar_response(self, calendar_path, *, window=None):
+        """Return login state or the optional calendar without rereading WeChat."""
+        immediate, current_time, now = self._state_response()
+        if immediate is not None:
+            return immediate
+        from calendar_snapshot import (
+            CalendarUnavailable,
+            calendar_header,
+            load_calendar_wire,
+            load_window_calendar_wire,
+        )
+
+        try:
+            if window is None:
+                calendar = load_calendar_wire(calendar_path, now=current_time, not_before=self.calendar_not_before)
+                fresh_grid = calendar.count(b"\n") > 2
+            else:
+                calendar, fresh_grid = load_window_calendar_wire(
+                    calendar_path, window, now=current_time, not_before=self.calendar_not_before,
+                )
+        except CalendarUnavailable:
+            calendar = calendar_header(current_time, window)[0]
+            fresh_grid = False
+        if self.calendar_not_before is not None and not fresh_grid:
+            self._schedule_collection_if_needed(now, self.calendar_not_before)
+            return b"TENNIS_WAIT_STOCK\n", TEXT
+        return calendar, TEXT
 
 
 class SnapshotServer(HTTPServer):
     request_queue_size = 4
 
-    def __init__(self, address, handler_class, snapshot_path, token_path, tls_context, recovery=None):
+    def __init__(self, address, handler_class, snapshot_path, token_path, tls_context, recovery=None,
+                 calendar_path=None):
         super().__init__(address, handler_class)
         self.snapshot_path = snapshot_path
         self.token_path = token_path
         self.tls_context = tls_context
         self.recovery = recovery
+        self.calendar_path = calendar_path
 
     def get_request(self):
         connection, address = super().get_request()
@@ -231,7 +275,26 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 {"WWW-Authenticate": "Bearer"},
             )
             return
-        if self.server.recovery is not None and self.headers.get_all(DISPLAY_HEADER) == ["1"]:
+        display_request = self.headers.get_all(DISPLAY_HEADER) == ["1"]
+        calendar_values = self.headers.get_all(CALENDAR_HEADER) if display_request else None
+        window = None
+        if calendar_values and calendar_values != ["1"]:
+            from calendar_snapshot import parse_window_header
+
+            window = parse_window_header(calendar_values[0]) if len(calendar_values) == 1 else None
+            if window is None:
+                self.send_plain(400, b"Invalid calendar window\n")
+                return
+            if self.server.recovery is None or self.server.calendar_path is None:
+                self.send_plain(503, b"Calendar unavailable\n")
+                return
+        if (self.server.recovery is not None and self.server.calendar_path is not None
+                and calendar_values):
+            body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
+            self.send_plain(200, body, {DISPLAY_HEADER: "1", CALENDAR_HEADER: calendar_values[0]},
+                            content_type=content_type)
+            return
+        if self.server.recovery is not None and display_request:
             body, content_type = self.server.recovery.response(self.server.snapshot_path)
             self.send_plain(200, body, {DISPLAY_HEADER: "1"}, content_type=content_type)
             return
@@ -267,6 +330,8 @@ def build_parser():
                         help="allow plaintext HTTP only on a loopback address behind a reverse proxy")
     parser.add_argument("--wechat-recovery", action="store_true",
                         help="enable authenticated recovery from the dedicated local WeChat session")
+    parser.add_argument("--calendar", type=Path,
+                        help="optional atomically published local calendar JSON for display clients")
     return parser
 
 
@@ -294,7 +359,7 @@ def main(argv=None):
 
         recovery = DisplayRecovery(WeChatLoginReader())
     server = SnapshotServer((args.host, args.port), SnapshotHandler,
-                            args.snapshot, args.token_file, context, recovery)
+                            args.snapshot, args.token_file, context, recovery, args.calendar)
     protocol = "https" if has_certificate else "http"
     print(f"Serving Tennis snapshot on {protocol}://{args.host}:{args.port}{SNAPSHOT_PATH}",
           file=sys.stderr)
