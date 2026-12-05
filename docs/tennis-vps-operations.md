@@ -100,6 +100,13 @@
 - 2.4 GHz WPA/WPA2 Wi-Fi（SSID 1–32 字节；密码 8–63 个可打印 ASCII 字符）、能从
   开发板访问的公共 HTTPS 域名，以及可验证的公开 CA 证书。
 
+新 VPS 上先运行 `tesseract --list-langs`，找到实际的语言数据目录。采集程序从
+`tennis-monitor.service` 的环境读取 `TESSDATA_PREFIX`，并把该目录的模型和 TSV 配置复制到
+`/dev/shm`。在部署账户的 `~/.config/tennis/collector.env` 增加 `TESSDATA_PREFIX`，值使用该目录的绝对路径。
+启动 monitor 前，确认 `chi_sim.traineddata`、`eng.traineddata` 和 `configs/tsv` 均可读。
+沿用私有解包装环境的 VPS 还需要保留原 monitor 的 `PATH`、`LD_LIBRARY_PATH`、`MAGICK_CODER_MODULE_PATH`
+和 `MAGICK_CONFIGURE_PATH`，以及专用桌面的 `DISPLAY` 和 `XAUTHORITY`。
+
 Green 选场配置应基于已验证的窗口尺寸和可见 UI。当前规范的
 `navigation.ocr_regions` 为：
 
