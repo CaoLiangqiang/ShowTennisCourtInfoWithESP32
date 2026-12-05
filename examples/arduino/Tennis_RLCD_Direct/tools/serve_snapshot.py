@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve authenticated Tennis snapshots and optional WeChat login recovery.
+"""Serve authenticated Tennis snapshots, WeChat login recovery and voice previews.
 
 The collector publishes ``{"captured_at": "...", "lines": [six strings]}``
 by atomically replacing --snapshot.  Login recovery reads the locally verified
@@ -10,12 +10,13 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
 import ssl
 import subprocess
 import sys
+from threading import Lock
 import time
 
 
@@ -28,6 +29,9 @@ CALENDAR_HEADER = "X-Tennis-Calendar"
 TEXT = "text/plain; charset=utf-8"
 QR_DISPLAY_LEASE_MS = 12000
 RECOVERY_RETRY_SECONDS = 90
+VOICE_HEADER = "X-Tennis-Voice"
+VOICE_CONTENT_TYPE = "application/octet-stream"
+VOICE_BODY_TIMEOUT = 3
 
 
 class SnapshotUnavailable(ValueError):
@@ -205,17 +209,20 @@ class DisplayRecovery:
         return calendar, TEXT
 
 
-class SnapshotServer(HTTPServer):
+class SnapshotServer(ThreadingHTTPServer):
     request_queue_size = 4
 
     def __init__(self, address, handler_class, snapshot_path, token_path, tls_context, recovery=None,
-                 calendar_path=None):
+                 calendar_path=None, voice_recognizer=None):
         super().__init__(address, handler_class)
         self.snapshot_path = snapshot_path
         self.token_path = token_path
         self.tls_context = tls_context
         self.recovery = recovery
         self.calendar_path = calendar_path
+        self.recovery_lock = Lock()
+        self.voice_recognizer = voice_recognizer
+        self.voice_lock = Lock()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -247,15 +254,12 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        if self.path != SNAPSHOT_PATH:
-            self.send_plain(404, b"Not found\n")
-            return
+    def _authorized(self):
         try:
             expected_token = load_bearer_token(self.server.token_path)
         except (OSError, SnapshotUnavailable):
             self.send_plain(503, b"Service unavailable\n")
-            return
+            return False
         authorization = self.headers.get("Authorization")
         if not authorization or not authorization.startswith("Bearer "):
             self.send_plain(
@@ -263,7 +267,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 b"Unauthorized\n",
                 {"WWW-Authenticate": "Bearer"},
             )
-            return
+            return False
         try:
             supplied_token = authorization[7:].encode("latin-1")
         except UnicodeEncodeError:
@@ -274,6 +278,14 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 b"Unauthorized\n",
                 {"WWW-Authenticate": "Bearer"},
             )
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path != SNAPSHOT_PATH:
+            self.send_plain(404, b"Not found\n")
+            return
+        if not self._authorized():
             return
         display_request = self.headers.get_all(DISPLAY_HEADER) == ["1"]
         calendar_values = self.headers.get_all(CALENDAR_HEADER) if display_request else None
@@ -290,12 +302,14 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 return
         if (self.server.recovery is not None and self.server.calendar_path is not None
                 and calendar_values):
-            body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
+            with self.server.recovery_lock:
+                body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
             self.send_plain(200, body, {DISPLAY_HEADER: "1", CALENDAR_HEADER: calendar_values[0]},
                             content_type=content_type)
             return
         if self.server.recovery is not None and display_request:
-            body, content_type = self.server.recovery.response(self.server.snapshot_path)
+            with self.server.recovery_lock:
+                body, content_type = self.server.recovery.response(self.server.snapshot_path)
             self.send_plain(200, body, {DISPLAY_HEADER: "1"}, content_type=content_type)
             return
         try:
@@ -306,10 +320,80 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self.send_plain(200, body)
 
     def do_HEAD(self):
-        self.send_plain(405, b"Method not allowed\n", {"Allow": "GET"})
+        methods = "GET, POST" if self.path == SNAPSHOT_PATH and self.server.voice_recognizer else "GET"
+        self.send_plain(405, b"Method not allowed\n", {"Allow": methods})
+
+    def _read_pcm(self, length):
+        deadline = time.monotonic() + VOICE_BODY_TIMEOUT
+        previous_timeout = self.connection.gettimeout()
+        pcm = bytearray()
+        try:
+            while len(pcm) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                block = self.rfile.read1(min(length - len(pcm), 16_384))
+                if not block:
+                    return None
+                pcm.extend(block)
+        finally:
+            self.connection.settimeout(previous_timeout)
+        return pcm
 
     def do_POST(self):
-        self.send_plain(405, b"Method not allowed\n", {"Allow": "GET"})
+        if self.server.voice_recognizer is None:
+            self.send_plain(405, b"Method not allowed\n", {"Allow": "GET"})
+            return
+        self.close_connection = True
+        if self.path != SNAPSHOT_PATH:
+            self.send_plain(404, b"Not found\n")
+            return
+        if not self._authorized():
+            return
+        if self.headers.get_all(VOICE_HEADER) != ["1"] or self.headers.get_all(DISPLAY_HEADER) != ["1"]:
+            self.send_plain(400, b"Invalid voice request\n")
+            return
+        if self.headers.get_all("Content-Type") != [VOICE_CONTENT_TYPE]:
+            self.send_plain(415, b"Unsupported audio type\n")
+            return
+        lengths = self.headers.get_all("Content-Length")
+        if lengths is None:
+            self.send_plain(411, b"Content-Length required\n")
+            return
+        if (len(lengths) != 1 or self.headers.get_all("Transfer-Encoding") is not None
+                or not lengths[0].isascii() or not lengths[0].isdigit()):
+            self.send_plain(400, b"Invalid Content-Length\n")
+            return
+
+        from voice_query import MAX_PCM_BYTES, MIN_PCM_BYTES, error_wire
+
+        if len(lengths[0]) > 6:
+            self.send_plain(413, b"Audio too large\n")
+            return
+        length = int(lengths[0])
+        if length > MAX_PCM_BYTES:
+            self.send_plain(413, b"Audio too large\n")
+            return
+        if length < MIN_PCM_BYTES or length % 2:
+            self.send_plain(400, b"Invalid PCM length\n")
+            return
+        if not self.server.voice_lock.acquire(blocking=False):
+            self.send_plain(200, error_wire("BUSY"))
+            return
+        try:
+            try:
+                pcm = self._read_pcm(length)
+            except TimeoutError:
+                self.send_plain(408, b"Audio upload timeout\n")
+                return
+            if pcm is None:
+                self.send_plain(400, b"Incomplete audio\n")
+                return
+            response = self.server.voice_recognizer(pcm)
+            self.send_plain(200, response)
+        finally:
+            self.server.voice_lock.release()
 
 
 def build_parser():
@@ -332,6 +416,8 @@ def build_parser():
                         help="enable authenticated recovery from the dedicated local WeChat session")
     parser.add_argument("--calendar", type=Path,
                         help="optional atomically published local calendar JSON for display clients")
+    parser.add_argument("--voice-python", type=Path, help="Python interpreter for the local ASR environment")
+    parser.add_argument("--voice-model", type=Path, help="directory of the local Mandarin ASR model")
     return parser
 
 
@@ -358,8 +444,19 @@ def main(argv=None):
         from wechat_login import WeChatLoginReader
 
         recovery = DisplayRecovery(WeChatLoginReader())
+    voice = None
+    if (args.voice_python is None) != (args.voice_model is None):
+        raise SystemExit("--voice-python and --voice-model must be supplied together")
+    if args.voice_python is not None:
+        from voice_query import VoiceRecognizer
+
+        python_path = args.voice_python.expanduser().absolute()
+        model_dir = args.voice_model.expanduser().absolute()
+        if not python_path.is_file() or not model_dir.is_dir():
+            raise SystemExit("Voice interpreter or model directory does not exist")
+        voice = VoiceRecognizer(python_path, model_dir)
     server = SnapshotServer((args.host, args.port), SnapshotHandler,
-                            args.snapshot, args.token_file, context, recovery, args.calendar)
+                            args.snapshot, args.token_file, context, recovery, args.calendar, voice)
     protocol = "https" if has_certificate else "http"
     print(f"Serving Tennis snapshot on {protocol}://{args.host}:{args.port}{SNAPSHOT_PATH}",
           file=sys.stderr)

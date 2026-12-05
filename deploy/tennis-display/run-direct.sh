@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the read-only loopback snapshot service.  TLS terminates at Nginx.
+# Start the loopback display service. TLS terminates at Nginx.
 set -eu
 
 display_root=${TENNIS_DISPLAY_ROOT:-"$HOME/tennis-display"}
@@ -31,6 +31,13 @@ case "${TENNIS_DISPLAY_CALENDAR:-0}" in
         ;;
     *) die "TENNIS_DISPLAY_CALENDAR must be 0 or 1" ;;
 esac
+
+voice_python=${TENNIS_DISPLAY_VOICE_PYTHON:-}
+voice_model=${TENNIS_DISPLAY_VOICE_MODEL:-}
+if [ -n "$voice_python$voice_model" ]; then
+    [ -n "$voice_python" ] && [ -n "$voice_model" ] || die "Voice requires both an interpreter and a model directory"
+    set -- "$@" --voice-python "$voice_python" --voice-model "$voice_model"
+fi
 
 exec "$python" "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/serve_snapshot.py" \
     --snapshot "$state_dir/snapshot.json" \

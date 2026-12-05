@@ -41,6 +41,8 @@ cd ESP32-S3-RLCD-4.2
 
 [Tennis Wi-Fi 直连示例](examples/arduino/Tennis_RLCD_Direct/Tennis_RLCD_Direct.ino)通过 Wi-Fi 请求 VPS 的 HTTPS 快照，显示绿茵余场与采集时间。微信登录失效后，屏幕可显示 VPS 官方微信窗口的二维码。本人通过手机微信确认后，屏幕清除二维码并等待新一轮余场。首次配网使用 [USB 配网工具](examples/arduino/Tennis_RLCD_Direct/tools/provision.py)，服务器设置见 [VPS 运维手册](docs/tennis-vps-operations.md)。
 
+[Tennis 语音查询原型](examples/arduino/Tennis_RLCD_Voice/README.md)用 BOOT 录音，由 VPS 识别查询条件，长按 KEY 确认后显示真实余场。
+
 | Arduino IDE 菜单项 | 非触摸版配置 |
 | --- | --- |
 | Board | ESP32S3 Dev Module |

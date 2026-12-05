@@ -10,6 +10,10 @@
 #include "display_bsp.h"
 #include "src/app_bsp/lvgl_bsp.h"
 #include "src/CalendarView.h"
+#if __has_include("VoiceRecorder.h")
+#include "VoiceRecorder.h"
+#define TENNIS_WITH_VOICE 1
+#endif
 
 extern "C" {
 LV_FONT_DECLARE(rlcd_chinese_20)
@@ -84,6 +88,10 @@ struct SnapshotPoll {
   bool oversizedResponse;
   size_t length;
   uint8_t body[kMaxResponseBytes];
+#ifdef TENNIS_WITH_VOICE
+  const uint8_t *audio;
+  size_t audioLength;
+#endif
 };
 
 static UiState uiState = UiState::WaitingConfig;
@@ -109,6 +117,26 @@ static TimeRange monitoredRange = {};
 static TimeRange draftRange = {6, 7};
 static RangePage rangePage = RangePage::Start;
 static bool rangeSaveError = false;
+
+#ifdef TENNIS_WITH_VOICE
+constexpr int kVoicePin = 0;
+enum class VoicePage { Idle, Record, Send, Confirm, Error };
+static VoicePage voicePage = VoicePage::Idle;
+static bool pendingVoiceUpload = false;
+static char spokenDate[11] = {};
+static TimeRange spokenRange = {};
+static TimeRange temporaryRange = {};
+static const char *voiceErrorLabel = nullptr;
+#endif
+
+static TimeRange viewRange() {
+#ifdef TENNIS_WITH_VOICE
+  if (temporaryRange.valid()) {
+    return temporaryRange;
+  }
+#endif
+  return monitoredRange;
+}
 
 static Config config;
 static char packedConfig[kMaxConfigBytes + 1] = {};
@@ -212,8 +240,45 @@ static void drawQrPage() {
   addLabel("Wi-Fi 直连 HTTPS", 16, 278, 368, LV_TEXT_ALIGN_CENTER);
 }
 
+#ifdef TENNIS_WITH_VOICE
+static void drawVoicePage() {
+  preparePage();
+  drawBar(0, 36);
+  addLabel("VOICE", 16, 7, 130, LV_TEXT_ALIGN_LEFT, true);
+  if (voicePage == VoicePage::Confirm) {
+    char window[16];
+    snprintf(window, sizeof(window), "%02u:00-%02u:00", spokenRange.start, spokenRange.end);
+    addLabel("绿茵网球中心", 16, 77, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel(spokenDate, 16, 121, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel(window, 16, 165, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel("TAP BACK", 16, 271, 150);
+    addLabel("HOLD OK", 216, 271, 168, LV_TEXT_ALIGN_RIGHT);
+    return;
+  }
+  if (voicePage == VoicePage::Record) {
+    const auto state = tennis_voice::captureState();
+    addLabel(state == tennis_voice::CaptureState::Starting ? "MIC" :
+             state == tennis_voice::CaptureState::Ready ? "RELEASE" : "REC",
+             16, 122, 368, LV_TEXT_ALIGN_CENTER);
+  } else if (voicePage == VoicePage::Send) {
+    addLabel("WAIT", 16, 122, 368, LV_TEXT_ALIGN_CENTER);
+  } else {
+    addLabel(voiceErrorLabel, 16, 122, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel("TAP BACK", 16, 271, 150);
+    addLabel("BOOT RETRY", 212, 271, 172, LV_TEXT_ALIGN_RIGHT);
+  }
+}
+#endif
+
 static void redrawLocked() {
   lv_obj_clean(page);
+#ifdef TENNIS_WITH_VOICE
+  if (voicePage != VoicePage::Idle) {
+    drawVoicePage();
+    lv_refr_now(lv_display_get_default());
+    return;
+  }
+#endif
   if (qrPixels != nullptr) {
     drawQrPage();
   } else if (configLoaded && rangePage != RangePage::Calendar) {
@@ -480,8 +545,9 @@ static uint32_t hashResponse(const uint8_t *body, size_t length) {
 static bool installCalendarResponse(const uint8_t *body, size_t length, bool *changed) {
   *changed = false;
   tennis_calendar::Snapshot candidate = {};
+  const TimeRange range = viewRange();
   if (!tennis_calendar::parsePayload(body, length, &candidate) ||
-      candidate.startHour != monitoredRange.start || candidate.endHour != monitoredRange.end) {
+      candidate.startHour != range.start || candidate.endHour != range.end) {
     return false;
   }
   const uint32_t hash = hashResponse(body, length);
@@ -665,10 +731,19 @@ static void fetchSnapshot(SnapshotPoll &poll) {
   }
   http.addHeader("Authorization", String("Bearer ") + token);
   http.addHeader("X-Tennis-Display", "1");
-  char calendarHeader[8];
-  snprintf(calendarHeader, sizeof(calendarHeader), "2,%02u,%02u", poll.range.start, poll.range.end);
-  http.addHeader("X-Tennis-Calendar", calendarHeader);
-  poll.status = http.GET();
+#ifdef TENNIS_WITH_VOICE
+  if (poll.audioLength != 0) {
+    http.addHeader("Content-Type", "application/octet-stream");
+    http.addHeader("X-Tennis-Voice", "1");
+    poll.status = http.POST(const_cast<uint8_t *>(poll.audio), poll.audioLength);
+  } else
+#endif
+  {
+    char calendarHeader[8];
+    snprintf(calendarHeader, sizeof(calendarHeader), "2,%02u,%02u", poll.range.start, poll.range.end);
+    http.addHeader("X-Tennis-Calendar", calendarHeader);
+    poll.status = http.GET();
+  }
   if (poll.status <= 0) {
     poll.error = "HTTPS_REQUEST";
   }
@@ -784,6 +859,125 @@ static void applySnapshot(const SnapshotPoll &poll) {
   showRecoveryState(UiState::Unavailable);
 }
 
+#ifdef TENNIS_WITH_VOICE
+static void voiceFailed(const char *label) {
+  voiceErrorLabel = label;
+  voicePage = VoicePage::Error;
+  Serial.printf("TENNIS_VOICE ERROR %s\n", label);
+  redraw();
+}
+
+static bool asciiDigit(uint8_t value) {
+  return value >= '0' && value <= '9';
+}
+
+static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
+  tennis_voice::clearCapture();
+  if (!current || poll.error != nullptr || poll.status != HTTP_CODE_OK) {
+    Serial.printf("TENNIS_VOICE HTTP %d\n", poll.status);
+    voiceFailed("VOICE OFFLINE");
+    return;
+  }
+  constexpr char prefix[] = "TENNIS_VOICE1\n";
+  const size_t prefixSize = sizeof(prefix) - 1;
+  if (poll.length < prefixSize || memcmp(poll.body, prefix, prefixSize) != 0) {
+    voiceFailed("BAD REPLY");
+    return;
+  }
+  const uint8_t *line = poll.body + prefixSize;
+  const size_t length = poll.length - prefixSize;
+  if (length == 23 && memcmp(line, "GREEN,", 6) == 0 && line[16] == ',' && line[19] == ',' &&
+      line[22] == '\n' && asciiDigit(line[17]) && asciiDigit(line[18]) &&
+      asciiDigit(line[20]) && asciiDigit(line[21])) {
+    for (size_t i = 0; i < 10; ++i) {
+      if ((i == 4 || i == 7) ? line[i + 6] != '-' : !asciiDigit(line[i + 6])) {
+        voiceFailed("BAD DATE");
+        return;
+      }
+    }
+    const TimeRange range = {
+        static_cast<uint8_t>((line[17] - '0') * 10 + line[18] - '0'),
+        static_cast<uint8_t>((line[20] - '0') * 10 + line[21] - '0')};
+    if (range.valid()) {
+      memcpy(spokenDate, line + 6, 10);
+      spokenDate[10] = 0;
+      spokenRange = range;
+      voicePage = VoicePage::Confirm;
+      Serial.printf("TENNIS_VOICE CHECK GREEN %s %02u %02u\n", spokenDate, range.start, range.end);
+      redraw();
+      return;
+    }
+  }
+  if (bodyEquals(line, length, "ERROR,VENUE\n")) {
+    voiceFailed("TRY GREEN");
+  } else if (bodyEquals(line, length, "ERROR,DATE\n")) {
+    voiceFailed("SAY A DATE");
+  } else if (bodyEquals(line, length, "ERROR,TIME\n")) {
+    voiceFailed("SAY AM OR PM");
+  } else if (bodyEquals(line, length, "ERROR,BUSY\n")) {
+    voiceFailed("BUSY");
+  } else if (bodyEquals(line, length, "ERROR,UNAVAILABLE\n")) {
+    voiceFailed("VOICE OFFLINE");
+  } else {
+    voiceFailed("SAY AGAIN");
+  }
+}
+
+static void serviceVoice() {
+  using tennis_voice::CaptureState;
+  static bool armed = false;
+  static bool rawPressed = false;
+  static bool stablePressed = false;
+  static uint32_t changedAt = 0;
+  static CaptureState previousState = CaptureState::Idle;
+  const uint32_t now = millis();
+  const bool pressed = digitalRead(kVoicePin) == LOW;
+  if (!armed) {
+    armed = !pressed;
+    return;
+  }
+  if (pressed != rawPressed) {
+    rawPressed = pressed;
+    changedAt = now;
+  }
+  if (rawPressed != stablePressed && now - changedAt >= kKeyDebounceMs) {
+    stablePressed = rawPressed;
+    if (stablePressed && configLoaded && rangePage == RangePage::Calendar && qrPixels == nullptr &&
+        (voicePage == VoicePage::Idle || voicePage == VoicePage::Error || voicePage == VoicePage::Confirm)) {
+      if (WiFi.status() != WL_CONNECTED || snapshotTask == nullptr) {
+        voiceFailed("VOICE OFFLINE");
+      } else if (tennis_voice::startCapture()) {
+        voicePage = VoicePage::Record;
+        previousState = CaptureState::Idle;
+      } else {
+        voiceFailed("MIC ERROR");
+      }
+    } else if (!stablePressed && voicePage == VoicePage::Record) {
+      tennis_voice::stopCapture();
+    }
+  }
+  if (voicePage != VoicePage::Record) {
+    return;
+  }
+  const CaptureState state = tennis_voice::captureState();
+  if (state == CaptureState::Ready && !stablePressed) {
+    pendingVoiceUpload = true;
+    voicePage = VoicePage::Send;
+    Serial.printf("TENNIS_VOICE SEND %u\n", static_cast<unsigned>(tennis_voice::capturedLength()));
+    redraw();
+  } else if (state == CaptureState::Error) {
+    tennis_voice::clearCapture();
+    voiceFailed("SAY AGAIN");
+  } else if (state != previousState) {
+    previousState = state;
+    if (state == CaptureState::Recording) {
+      Serial.println("TENNIS_VOICE REC");
+    }
+    redraw();
+  }
+}
+#endif
+
 static void serviceNetwork() {
   if (!configLoaded) {
     return;
@@ -792,12 +986,25 @@ static void serviceNetwork() {
   const bool connected = WiFi.status() == WL_CONNECTED;
   if (snapshotReady.exchange(false, std::memory_order_acquire)) {
     snapshotInFlight = false;
-    if (connected && snapshotPoll.networkGeneration == networkGeneration) {
+    const bool current = connected && snapshotPoll.networkGeneration == networkGeneration;
+#ifdef TENNIS_WITH_VOICE
+    if (snapshotPoll.audioLength != 0) {
+      applyVoiceResult(snapshotPoll, current);
+    } else
+#endif
+    if (current) {
       applySnapshot(snapshotPoll);
     }
     memset(snapshotPoll.body, 0, sizeof(snapshotPoll.body));
   }
   if (!connected) {
+#ifdef TENNIS_WITH_VOICE
+    if (pendingVoiceUpload) {
+      pendingVoiceUpload = false;
+      tennis_voice::clearCapture();
+      voiceFailed("VOICE OFFLINE");
+    }
+#endif
     if (wasConnected) {
       wasConnected = false;
       ++networkGeneration;
@@ -824,12 +1031,21 @@ static void serviceNetwork() {
   }
   const uint32_t pollInterval = (qrPixels != nullptr || !hasCalendar) ?
       kRecoveryPollIntervalMs : kNormalPollIntervalMs;
-  if (snapshotTask != nullptr && monitoredRange.valid() && !snapshotInFlight &&
-      (pendingImmediatePoll || now - lastPollAt >= pollInterval)) {
-    pendingImmediatePoll = false;
-    lastPollAt = now;
-    if (!hasCalendar && qrPixels == nullptr) {
-      setUiState(UiState::ConnectingServer);
+  const TimeRange range = viewRange();
+  bool shouldPoll = range.valid() && (pendingImmediatePoll || now - lastPollAt >= pollInterval);
+#ifdef TENNIS_WITH_VOICE
+  const bool sendingVoice = pendingVoiceUpload;
+  shouldPoll = sendingVoice || (shouldPoll && voicePage == VoicePage::Idle);
+#else
+  constexpr bool sendingVoice = false;
+#endif
+  if (snapshotTask != nullptr && shouldPoll && !snapshotInFlight) {
+    if (!sendingVoice) {
+      pendingImmediatePoll = false;
+      lastPollAt = now;
+      if (!hasCalendar && qrPixels == nullptr) {
+        setUiState(UiState::ConnectingServer);
+      }
     }
     // These three parsed fields occupy adjacent bytes in packedConfig. The
     // worker receives a private copy so USB provisioning can replace it safely.
@@ -837,7 +1053,12 @@ static void serviceNetwork() {
     memcpy(snapshotPoll.credentials, config.endpoint, credentialsSize);
     snapshotPoll.timeoutMs = currentHttpTimeoutMs();
     snapshotPoll.networkGeneration = networkGeneration;
-    snapshotPoll.range = monitoredRange;
+    snapshotPoll.range = range;
+#ifdef TENNIS_WITH_VOICE
+    snapshotPoll.audio = sendingVoice ? tennis_voice::capturedPcm() : nullptr;
+    snapshotPoll.audioLength = sendingVoice ? tennis_voice::capturedLength() : 0;
+    pendingVoiceUpload = false;
+#endif
     snapshotPoll.status = 0;
     snapshotPoll.error = nullptr;
     snapshotPoll.oversizedResponse = false;
@@ -862,8 +1083,9 @@ static void printCalendarStatus() {
   if (focusedOffset >= 0) {
     tennis_calendar::dateForOffset(calendarSnapshot, focusedOffset, focusedDate, sizeof(focusedDate));
   }
+  const TimeRange range = viewRange();
   Serial.printf("TENNIS_CAL_STATUS RANGE %02u %02u OFF %d DATE %s CAP %s\n",
-                monitoredRange.start, monitoredRange.end, focusedOffset, focusedDate, capturedAt);
+                range.start, range.end, focusedOffset, focusedDate, capturedAt);
   static constexpr char kMarks[] = "UFHN";
   for (int offset = 0; offset < tennis_calendar::kCalendarDays; ++offset) {
     const auto &entry = calendarSnapshot.days[offset];
@@ -876,6 +1098,15 @@ static void printCalendarStatus() {
 }
 
 static void tapKey() {
+#ifdef TENNIS_WITH_VOICE
+  if (voicePage != VoicePage::Idle) {
+    if (voicePage == VoicePage::Confirm || voicePage == VoicePage::Error) {
+      voicePage = VoicePage::Idle;
+      redraw();
+    }
+    return;
+  }
+#endif
   if (!configLoaded || qrPixels != nullptr) {
     return;
   }
@@ -900,6 +1131,23 @@ static void tapKey() {
 }
 
 static void holdKey() {
+#ifdef TENNIS_WITH_VOICE
+  if (voicePage != VoicePage::Idle) {
+    if (voicePage == VoicePage::Confirm) {
+      temporaryRange = spokenRange;
+      memcpy(previousRangeDate, spokenDate, sizeof(previousRangeDate));
+      ++networkGeneration;
+      pendingImmediatePoll = true;
+      clearCalendarData();
+      uiState = WiFi.status() == WL_CONNECTED ? UiState::ConnectingServer : UiState::ConnectingWiFi;
+      voicePage = VoicePage::Idle;
+      Serial.printf("TENNIS_VOICE CONFIRMED %s %02u %02u\n",
+                    spokenDate, spokenRange.start, spokenRange.end);
+      redraw();
+    }
+    return;
+  }
+#endif
   if (!configLoaded || qrPixels != nullptr) {
     return;
   }
@@ -909,7 +1157,8 @@ static void holdKey() {
   } else if (rangePage == RangePage::Start) {
     rangePage = RangePage::End;
   } else {
-    if (draftRange.start != monitoredRange.start || draftRange.end != monitoredRange.end) {
+    const bool changed = draftRange.start != monitoredRange.start || draftRange.end != monitoredRange.end;
+    if (changed) {
       const uint16_t packedRange = (static_cast<uint16_t>(draftRange.start) << 8) | draftRange.end;
       if (!draftRange.valid() || preferences.putUShort(kRangeKey, packedRange) != sizeof(packedRange) ||
           preferences.getUShort(kRangeKey) != packedRange) {
@@ -917,11 +1166,20 @@ static void holdKey() {
         redraw();
         return;
       }
+    }
+    if (changed
+#ifdef TENNIS_WITH_VOICE
+        || temporaryRange.valid()
+#endif
+    ) {
       if (hasCalendar && focusedOffset >= 0) {
         tennis_calendar::dateForOffset(calendarSnapshot, focusedOffset, previousRangeDate,
                                        sizeof(previousRangeDate));
       }
       monitoredRange = draftRange;
+#ifdef TENNIS_WITH_VOICE
+      temporaryRange = {};
+#endif
       ++networkGeneration;
       pendingImmediatePoll = true;
       clearCalendarData();
@@ -1091,6 +1349,9 @@ void setup() {
   Serial.setRxBufferSize(kMaxConfigBytes + kMaxCommandBytes + 64);
   Serial.begin(115200);
   pinMode(kKeyPin, INPUT_PULLUP);
+#ifdef TENNIS_WITH_VOICE
+  pinMode(kVoicePin, INPUT_PULLUP);
+#endif
   if (xTaskCreate(fetchSnapshots, "snapshot", 10 * 1024, nullptr, 1, &snapshotTask) != pdPASS) {
     printError("HTTPS_TASK");
   }
@@ -1116,6 +1377,9 @@ void loop() {
   expireQr();
   consumeSerial();
   serviceKey();
+#ifdef TENNIS_WITH_VOICE
+  serviceVoice();
+#endif
   expireSerialFrame();
   expireQr();
   serviceNetwork();

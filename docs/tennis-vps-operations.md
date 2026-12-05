@@ -390,3 +390,83 @@ systemctl --user disable --now tennis-display-green-collect.timer tennis-display
 | 12/10 | 球拍＋球 | 12/06 00:11:22 |
 
 12/06 和 12/11–12/13 本轮缺少可核实的预约记录，格子只显示日期。
+
+## 8. 语音查询 VPS 部署
+
+语音原型复用上面的认证 HTTPS 入口。确认日历与微信恢复服务能正常启动后，在 VPS 部署账号下准备独立的识别环境。已验证环境为 Linux x86‑64、Python 3.10 与 `sherpa-onnx` 1.13.8。以下命令使用系统的 `python3 -m pip` 安装到指定的虚拟环境目录。模型文件采用已实测的发布者仓库修订，下载后按清单核验。 [模型来源](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/tree/204ad334e2e683fd295359930cc16fc0432a23ac)
+
+```sh
+(
+  set -eu
+  umask 077
+  voice_root="$HOME/.local/state/tennis-direct/voice-asr"
+  install -d -m 700 "$voice_root"
+  voice_install=$(mktemp -d "$voice_root/install.XXXXXXXX")
+  python3 -m venv --without-pip "$voice_install/venv"
+  voice_python="$voice_install/venv/bin/python"
+  target=$("$voice_python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+  python3 -m pip install --only-binary=:all: --target "$target" \
+    'sherpa-onnx==1.13.8' 'sherpa-onnx-core==1.13.8'
+  "$voice_python" -c 'import sherpa_onnx'
+
+  voice_model="$voice_install/model"
+  mkdir "$voice_model"
+  cd "$voice_model"
+  model_base=https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/resolve/204ad334e2e683fd295359930cc16fc0432a23ac
+  for model_file in tokens.txt decoder-epoch-99-avg-1.onnx \
+      encoder-epoch-99-avg-1.int8.onnx joiner-epoch-99-avg-1.int8.onnx; do
+    curl --fail --location --retry 2 --output "$model_file" "$model_base/$model_file"
+  done
+  sha256sum -c <<'SHA256'
+8b294db9045d6e5f94647f4c1eec1af4da143a75053c399611444b378ff966ac  tokens.txt
+5ee0f03a2768ff1d5c83ef3a493243c7935d316cd41280037b14783a3467cc78  decoder-epoch-99-avg-1.onnx
+1c556ea57cec304e55ec4b72e52c1cc098bb01476ed7d90f3de939fe126487b1  encoder-epoch-99-avg-1.int8.onnx
+a7cf9d82757bdcf786059454495a9ca95e4bd7347f72473fc08d794475c36169  joiner-epoch-99-avg-1.int8.onnx
+SHA256
+  printf 'TENNIS_DISPLAY_VOICE_PYTHON=%s\n' "$voice_python"
+  printf 'TENNIS_DISPLAY_VOICE_MODEL=%s\n' "$voice_model"
+)
+```
+
+如果 VPS 下载较慢，可以从可信镜像获取同版本的 wheel 和模型文件，或从管理机经 SSH 上传。启用前按同一份模型 SHA-256 清单核验文件。
+
+将本仓库的新版显示服务部署到 VPS。若 `ExecStart` 使用 `run-direct.sh`，把输出的两项写入 `~/.config/tennis-display/display.env`。若现有 systemd drop-in 直接运行 `serve_snapshot.py`，更新其脚本路径，并把这两个值传给 `--voice-python` 和 `--voice-model`，同时保留该部署的快照、日历和微信恢复参数。可用 `systemctl --user cat tennis-display-direct.service` 查看实际启动配置。
+
+同步 [反向代理示例](../deploy/tennis-display/nginx-tennis-display.conf) 中的 `X-Tennis-Voice` 请求头转发。HTTPS 入口的同一路径接收语音 `POST` 和日历 `GET`。校验并重载反向代理配置后，让 systemd 重新读取单元并重启显示服务。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart tennis-display-direct.service
+systemctl --user is-active tennis-display-direct.service
+```
+
+从 VPS 本机发一秒钟合成静音检查接口。若状态目录有改动，先将 `TENNIS_DISPLAY_STATE_DIR` 设置为实际路径。成功响应为 `TENNIS_VOICE1` 和 `ERROR,NO_SPEECH` 两行。
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import os
+from urllib.request import Request, urlopen
+
+state_dir = Path(os.environ.get("TENNIS_DISPLAY_STATE_DIR") or Path.home() / ".local/state/tennis-direct")
+token = (state_dir / "device.token").read_text().strip()
+request = Request(
+    "http://127.0.0.1:8766/v1/snapshot",
+    data=bytes(32_000),
+    headers={
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/octet-stream",
+        "X-Tennis-Display": "1",
+        "X-Tennis-Voice": "1",
+    },
+)
+with urlopen(request, timeout=12) as response:
+    wire = response.read(128)
+assert wire == b"TENNIS_VOICE1\nERROR,NO_SPEECH\n", "语音接口静音检查未通过"
+print(wire.decode("ascii"), end="")
+PY
+```
+
+最后用开发板通过公开 HTTPS 入口录一句话，按 [语音原型实机验收](../examples/arduino/Tennis_RLCD_Voice/README.md#2026-12-06-实机验收) 的顺序检查条件预览、长按确认及日历回读。部署凭据、模型文件、Python 环境和所有录音均留在运行设备的私有目录。
+
+如需停用语音，从当前启动配置移除两项语音环境变量或对应的命令行参数，重启显示服务并用开发板验证日历回读。

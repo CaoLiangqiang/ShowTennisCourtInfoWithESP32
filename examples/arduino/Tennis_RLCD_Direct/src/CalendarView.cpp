@@ -465,6 +465,9 @@ void draw(lv_obj_t *page, const Snapshot &snapshot, int focusedOffset) {
   }
   drawBar(page, 264, 2);
   addSmall(page, "TAP DAY", 16, 274, 156, LV_TEXT_ALIGN_LEFT, false, true);
+#if __has_include("../VoiceRecorder.h")
+  addSmall(page, "BOOT MIC", 149, 274, 102, LV_TEXT_ALIGN_CENTER, false, true);
+#endif
   addSmall(page, "HOLD SET", 228, 274, 156, LV_TEXT_ALIGN_RIGHT, false, true);
 }
 

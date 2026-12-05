@@ -9,9 +9,10 @@ readonly LV_CONF_SHA256='e9f96d480ebb5ae27a2eb0f524fa5028a4e56e7f2e0be001a6173b0
 
 usage() {
   cat <<'EOF'
-Usage: tools/arduino/build-tennis.sh [--install-core] [all|offline|vps|direct]
+Usage: tools/arduino/build-tennis.sh [--install-core] [all|offline|vps|direct|voice]
 
-Builds the selected Tennis sketch (all by default).  --install-core downloads
+Builds the selected Tennis sketch (all by default). The voice target builds the
+direct calendar with the BOOT speech query prototype. --install-core downloads
 the pinned ESP32 Arduino core into .local/arduino; no global Arduino state is
 changed.  Set ARDUINO_CLI to use a particular Arduino CLI executable.
 EOF
@@ -22,7 +23,7 @@ target=all
 while (($#)); do
   case "$1" in
     --install-core) install_core=true ;;
-    all|offline|vps|direct) target=$1 ;;
+    all|offline|vps|direct|voice) target=$1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -85,6 +86,22 @@ build() {
     --libraries "$LIBRARIES" --build-path "$BUILD_ROOT/$name" --clean "$sketch"
 }
 
+build_voice() {
+  local examples="$REPO_ROOT/examples/arduino"
+  local calendar="$examples/Tennis_RLCD_Direct"
+  local audio="$examples/RLCD_USB_Audio"
+  local voice="$examples/Tennis_RLCD_Voice"
+  local staged
+  staged="$(mktemp -d "$BUILD_ROOT/.voice-source.XXXXXXXX")/Tennis_RLCD_Direct"
+  mkdir -p "$staged/src"
+  cp "$calendar/Tennis_RLCD_Direct.ino" "$calendar/display_bsp.cpp" "$calendar/display_bsp.h" "$staged/"
+  cp -R "$calendar/src/." "$staged/src/"
+  cp "$audio/codec_bsp.h" "$audio/codec_bsp.cpp" "$audio/i2c_bsp.h" "$audio/i2c_bsp.cpp" "$staged/"
+  cp -R "$audio/src/ExternLib" "$staged/src/"
+  cp "$voice/VoiceRecorder.h" "$voice/VoiceRecorder.cpp" "$staged/"
+  build Tennis_RLCD_Voice "$staged"
+}
+
 case "$target" in
   all)
     build Tennis_RLCD_Offline "$REPO_ROOT/examples/arduino/Tennis_RLCD_Offline"
@@ -94,4 +111,5 @@ case "$target" in
   offline) build Tennis_RLCD_Offline "$REPO_ROOT/examples/arduino/Tennis_RLCD_Offline" ;;
   vps) build Tennis_RLCD_VPS "$REPO_ROOT/examples/arduino/Tennis_RLCD_VPS" ;;
   direct) build Tennis_RLCD_Direct "$REPO_ROOT/examples/arduino/Tennis_RLCD_Direct" ;;
+  voice) build_voice ;;
 esac
