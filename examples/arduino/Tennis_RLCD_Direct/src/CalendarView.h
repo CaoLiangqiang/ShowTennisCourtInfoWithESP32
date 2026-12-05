@@ -35,6 +35,7 @@ int normalizeFocus(const Snapshot &snapshot, int requestedOffset);
 int nextFocus(const Snapshot &snapshot, int currentOffset);
 bool dateForOffset(const Snapshot &snapshot, int offset, char *out, size_t outSize);
 int focusForDate(const Snapshot &snapshot, const char *date);
+const char *weekdayLabel(const char *date);
 void captureForOffset(const Snapshot &snapshot, int offset, char *out, size_t outSize);
 
 }  // namespace tennis_calendar

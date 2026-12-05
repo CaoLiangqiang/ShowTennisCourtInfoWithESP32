@@ -15,20 +15,23 @@ VOICE_PREFIX = "TENNIS_VOICE1\n"
 ASR_TIMEOUT = 7
 
 NUM = r"(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})"
-PERIOD = r"(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上)"
+PERIOD = r"(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|晚上|晚间|夜里|夜间|早|晚)"
 CLOCK = rf"{NUM}(?:(?:点|时)(?:整|钟)?|:00)?"
 RANGE = re.compile(
     rf"(?<![0-9零〇一二两三四五六七八九十:])"
     rf"(?P<start_period>{PERIOD})?(?P<start>{CLOCK})"
-    rf"(?:到|至|[-~—–])(?P<end_period>{PERIOD})?(?P<end>{CLOCK})"
+    rf"[,、]?(?:到|至|[-~—–])[,、]?(?P<end_period>{PERIOD})?(?P<end>{CLOCK})"
     rf"(?![0-9零〇一二两三四五六七八九十:半分])"
 )
 DAY = re.compile(
     rf"(?P<iso>[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})"
     rf"|(?P<month>{NUM})月(?P<day>{NUM})(?:日|号)"
-    rf"|(?P<relative>大后天|后天|明天|今天|今晚|今早|明晚|明早)"
-    rf"|(?P<week>本|这|下)?(?:周|星期|礼拜)(?P<weekday>[一二三四五六日天1-7])"
+    rf"|(?P<relative>大后天|后天|明天|今天|[今明][早晚](?:上(?!午))?)"
+    rf"|(?P<week>本|这(?:个)?|下(?:个)?)?(?:周|星期|礼拜)(?P<weekday>[一二三四五六日天1-7])"
 )
+DAY_PERIOD = re.compile(rf"[,、]*(?P<period>{PERIOD})")
+CLOCK_NUMBER = re.compile(NUM)
+PUNCTUATION = r"[,。!?、;·]"
 GREEN = re.compile(r"[绿綠][茵荫阴音](?:网球(?:运动)?中心|网球场|网球馆|球场)?|律因网球中心")
 FILLER = re.compile(
     r"(?:请|麻烦|帮我|我想|查询|查找|查|差|看|找|一下|的|在|有没有|是否有|有空|"
@@ -37,6 +40,7 @@ FILLER = re.compile(
 RELATIVE = {
     "今天": (0, None), "明天": (1, None), "后天": (2, None), "大后天": (3, None),
     "今晚": (0, "晚上"), "今早": (0, "早上"), "明晚": (1, "晚上"), "明早": (1, "早上"),
+    "今晚上": (0, "晚上"), "今早上": (0, "早上"), "明晚上": (1, "晚上"), "明早上": (1, "早上"),
 }
 DIGITS = dict(zip("〇一二三四五六七八九", range(10)), 零=0, 两=2)
 
@@ -65,7 +69,10 @@ def _requested_day(match, today):
         label = match["weekday"].replace("天", "日")
         weekday = int(label) - 1 if label.isascii() else "一二三四五六日".index(label)
         offset = weekday - today.weekday()
-        if match["week"] == "下" or (match["week"] is None and offset < 0):
+        week = match["week"]
+        if week is None and offset == 0:
+            raise ValueError("A bare weekday matching today needs an explicit week")
+        if (week or "").startswith("下") or (week is None and offset < 0):
             offset += 7
         return today + timedelta(days=offset), None
     if match["iso"]:
@@ -82,26 +89,28 @@ def _hour(clock, period):
     value = _number(digits)
     if value is None:
         return None
-    if re.fullmatch(r"[0-9]{2}:00", clock) and period is None:
-        return value
-    if period in {"清晨", "早上", "上午", "凌晨"}:
+    absolute = bool(re.fullmatch(r"[0-9]{2}:00", clock))
+    if period is None:
+        return value if absolute or value == 0 or 13 <= value <= 24 else None
+    if period in {"清晨", "早晨", "早上", "上午", "凌晨", "早"}:
         return value if 0 <= value < 12 else None
     if period == "中午":
-        return 13 if value == 1 else value if 11 <= value <= 13 else None
-    if period in {"下午", "傍晚", "晚上"}:
-        if period == "下午":
-            return value + 12 if 1 <= value < 12 else value if 13 <= value <= 23 else None
-        if value == 12 and period == "晚上":
-            return 24
-        return value + 12 if 5 <= value < 12 else value if 17 <= value <= 24 else None
-    return value if value == 0 or 13 <= value <= 24 else None
+        return 13 if value == 1 and not absolute else value if 11 <= value <= 13 else None
+    if period == "下午":
+        return value + 12 if 1 <= value < 12 and not absolute else value if 13 <= value <= 23 else None
+    if value == 12 and not absolute and period != "傍晚":
+        return 24
+    return value + 12 if 5 <= value < 12 and not absolute else value if 17 <= value <= 24 else None
 
 
 def query_preview(transcript, *, now=None):
     """Accept one day and hour range for the configured Green venue."""
     text = unicodedata.normalize("NFKC", transcript).lower()
-    text = re.sub(r"[\s，,。！？!?、；;·]+", "", text)
-    if not text:
+    # A break between digits must not silently turn a fragmented clock into a new one.
+    if re.search(r"(?<=[0-9零〇一二两三四五六七八九十])\s+(?=[0-9零〇一二两三四五六七八九十])", text):
+        return error_wire("TIME")
+    text = re.sub(r"\s+", "", text)
+    if not re.sub(PUNCTUATION, "", text):
         return error_wire("NO_SPEECH")
     if len(text) > 160:
         return error_wire("UNAVAILABLE")
@@ -113,11 +122,6 @@ def query_preview(transcript, *, now=None):
     if len(days) != 1:
         return error_wire("DATE")
     day_match = days[0]
-    # Keep the same offsets but hide date digits and separators from the clock parser.
-    time_text = text[:day_match.start()] + " " * len(day_match.group()) + text[day_match.end():]
-    times = list(RANGE.finditer(time_text))
-    if len(times) != 1 or "半" in text:
-        return error_wire("TIME")
 
     now = now or datetime.now(SHANGHAI)
     today = now.astimezone(SHANGHAI).date()
@@ -128,17 +132,31 @@ def query_preview(transcript, *, now=None):
     if not 0 <= (selected - today).days <= 13 - today.weekday():
         return error_wire("DATE")
 
-    time_match = times[0]
-    start_period = time_match["start_period"] or implied_period
-    end_period = time_match["end_period"] or start_period
-    if implied_period and any(period is not None and period != implied_period
-                              for period in (start_period, end_period)):
+    # A period before a venue belongs to the day. A period next to a clock
+    # remains attached to that clock so an explicit AM-to-PM span still works.
+    detached_period = DAY_PERIOD.match(text, day_match.end())
+    if detached_period and CLOCK_NUMBER.match(text, detached_period.end()):
+        detached_period = None
+    end_of_day = detached_period.end() if detached_period else day_match.end()
+    day_period = detached_period["period"] if detached_period else implied_period
+    date_periods = {period for period in (implied_period, day_period) if period}
+
+    # Preserve offsets and punctuation while hiding the date from the clock parser.
+    time_text = text[:day_match.start()] + " " * (end_of_day - day_match.start()) + text[end_of_day:]
+    times = list(RANGE.finditer(time_text))
+    if len(times) != 1 or "半" in text:
         return error_wire("TIME")
+    time_match = times[0]
+    start_period = time_match["start_period"] or day_period
+    end_period = time_match["end_period"] or start_period
     if not any(mark in time_match.group() for mark in ("点", "时", ":")):
         return error_wire("TIME")
     start = _hour(time_match["start"], start_period)
     end = _hour(time_match["end"], end_period)
     if start is None or end is None or not 0 <= start < end <= 24:
+        return error_wire("TIME")
+    if any((_hour(time_match["start"], period), _hour(time_match["end"], period)) != (start, end)
+           for period in date_periods):
         return error_wire("TIME")
 
     tail = []
@@ -147,10 +165,12 @@ def query_preview(transcript, *, now=None):
         if match.start() < end_of_previous:
             return error_wire("TIME")
         tail.append(text[end_of_previous:match.start()])
-        end_of_previous = match.end()
+        end_of_previous = end_of_day if match is day_match else match.end()
     tail.append(text[end_of_previous:])
-    if not FILLER.fullmatch("".join(tail)):
-        return error_wire("TIME" if venues else "VENUE")
+    remainder = re.sub(PUNCTUATION, "", "".join(tail))
+    if not FILLER.fullmatch(remainder):
+        clock_fragment = ":" in remainder or re.search(rf"{NUM}分", remainder)
+        return error_wire("TIME" if venues or clock_fragment else "VENUE")
     return f"{VOICE_PREFIX}GREEN,{selected.isoformat()},{start:02d},{end:02d}\n".encode("ascii")
 
 

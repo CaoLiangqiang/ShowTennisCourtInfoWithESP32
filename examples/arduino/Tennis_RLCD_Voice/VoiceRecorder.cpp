@@ -18,7 +18,8 @@ constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 constexpr size_t kMaxFrames = kSampleRate * 5;
 constexpr size_t kMinFrames = kSampleRate * 4 / 10;
-constexpr size_t kTailFrames = kSampleRate * 8 / 100;
+// Allow eleven more audio chunks for the final syllable after BOOT release.
+constexpr size_t kTailFrames = kSampleRate * 176 / 1000;
 constexpr size_t kChunkFrames = 256;
 constexpr size_t kBufferBytes = kMaxFrames * kChannels * sizeof(int16_t);
 constexpr int64_t kCaptureDeadlineUs = 5400000;

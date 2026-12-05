@@ -398,6 +398,17 @@ int nextFocus(const Snapshot &snapshot, int currentOffset) {
   return currentOffset == endOffset ? 0 : currentOffset + 1;
 }
 
+const char *weekdayLabel(const char *date) {
+  static constexpr const char *labels[] = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"};
+  int year;
+  int month;
+  int day;
+  if (date == nullptr || strlen(date) != 10 || !parseDate(date, &year, &month, &day)) {
+    return nullptr;
+  }
+  return labels[weekdayForDate(year, month, day)];
+}
+
 int focusForDate(const Snapshot &snapshot, const char *date) {
   if (date == nullptr || strlen(date) != 10) {
     return -1;

@@ -1,16 +1,19 @@
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from pathlib import Path
+from struct import pack
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 import json
 
 from calendar_snapshot import SHANGHAI
 from serve_snapshot import SnapshotHandler, SnapshotServer
+from voice_asr import MODEL_FILES, recognize
 from voice_query import ASR_TIMEOUT, MAX_PCM_BYTES, MIN_PCM_BYTES, VoiceRecognizer, error_wire, query_preview
 
 
@@ -24,6 +27,26 @@ HEADERS = {
     "X-Tennis-Display": "1",
     "X-Tennis-Voice": "1",
 }
+
+
+class VoiceAudioGateTest(TestCase):
+    def test_signal_gate_rejects_weak_audio_without_loading_decoder(self):
+        factory = Mock(side_effect=RuntimeError("decoder reached"))
+        runtime = SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=factory))
+        pairs = MIN_PCM_BYTES // 4
+        with TemporaryDirectory() as directory, patch.dict("sys.modules", {"sherpa_onnx": runtime}):
+            model = Path(directory)
+            for filename in MODEL_FILES.values():
+                (model / filename).touch()
+
+            for samples in ((0, 0), (600, 600), (600 - 63, 600 + 63)):
+                with self.subTest(samples=samples):
+                    self.assertEqual(recognize(pack("<hh", *samples) * pairs, model), "")
+            factory.assert_not_called()
+
+            with patch.dict("os.environ", {}), self.assertRaisesRegex(RuntimeError, "decoder reached"):
+                recognize(pack("<hh", -65, 65) * pairs, model)
+            factory.assert_called_once()
 
 
 class VoiceQueryTest(TestCase):
@@ -42,6 +65,43 @@ class VoiceQueryTest(TestCase):
         ):
             with self.subTest(transcript=transcript):
                 self.assertEqual(query_preview(transcript, now=TODAY), expected)
+
+    def test_relative_days_and_matching_morning_or_evening_forms(self):
+        for transcript, expected in (
+            ("明天早晨七点到八点", b"GREEN,2026-12-07,07,08"),
+            ("明早上午七点到八点", b"GREEN,2026-12-07,07,08"),
+            ("查明早上绿茵07:00到08:00", b"GREEN,2026-12-07,07,08"),
+            ("明天，上午，绿茵，七点到八点", b"GREEN,2026-12-07,07,08"),
+            ("查周六早上七点到八点", b"GREEN,2026-12-12,07,08"),
+            ("这星期六早七点到八点", b"ERROR,DATE"),
+            ("明晚傍晚六点到八点", b"GREEN,2026-12-07,18,20"),
+            ("查明晚上绿茵六点到八点", b"GREEN,2026-12-07,18,20"),
+            ("查星期六晚六点到八点", b"GREEN,2026-12-12,18,20"),
+            ("礼拜六夜间七点到八点", b"GREEN,2026-12-12,19,20"),
+            ("明天早上七点到晚上八点", b"GREEN,2026-12-07,07,20"),
+        ):
+            with self.subTest(transcript=transcript):
+                self.assertEqual(query_preview(transcript, now=TODAY), b"TENNIS_VOICE1\n" + expected + b"\n")
+
+    def test_weekday_boundaries_and_shanghai_midnight(self):
+        saturday = datetime(2026, 12, 5, 12, tzinfo=SHANGHAI)
+        monday = datetime(2026, 12, 7, 12, tzinfo=SHANGHAI)
+        shanghai_sunday_just_after_midnight = datetime(2026, 12, 5, 16, 1, tzinfo=timezone.utc)
+        for now, transcript, expected in (
+            (saturday, "周六晚上六点到八点", b"ERROR,DATE"),
+            (saturday, "本周六晚上六点到八点", b"GREEN,2026-12-05,18,20"),
+            (saturday, "下个星期六晚上六点到八点", b"GREEN,2026-12-12,18,20"),
+            (saturday, "礼拜天早七点到八点", b"GREEN,2026-12-06,07,08"),
+            (TODAY, "这个礼拜六晚上六点到八点", b"ERROR,DATE"),
+            (TODAY, "周日晚上六点到八点", b"ERROR,DATE"),
+            (TODAY, "本星期天晚上六点到八点", b"GREEN,2026-12-06,18,20"),
+            (TODAY, "下周日晚间六点到八点", b"GREEN,2026-12-13,18,20"),
+            (TODAY, "十二月十四日晚上六点到八点", b"ERROR,DATE"),
+            (monday, "下周日早上七点到八点", b"GREEN,2026-12-20,07,08"),
+            (shanghai_sunday_just_after_midnight, "明早七点到八点", b"GREEN,2026-12-07,07,08"),
+        ):
+            with self.subTest(now=now, transcript=transcript):
+                self.assertEqual(query_preview(transcript, now=now), b"TENNIS_VOICE1\n" + expected + b"\n")
 
     def test_uncertain_command_leaves_calendar_unchanged(self):
         for transcript, reason in (
@@ -62,6 +122,19 @@ class VoiceQueryTest(TestCase):
             ("查明天绿茵18:30到20:00", "TIME"),
             ("查明天绿茵十八点到二十点到二十二点", "TIME"),
             ("给我取消明天绿茵十八点到二十点的监控", "TIME"),
+            ("明早晚上六点到八点", "TIME"),
+            ("明晚上午七点到八点", "TIME"),
+            ("明晚06:00到08:00", "TIME"),
+            ("明早晚上，绿茵，七点到八点", "TIME"),
+            ("明晚，傍晚，绿茵，下午两点到四点", "TIME"),
+            ("查晚上七点到八点", "DATE"),
+            ("查明天周六晚上七点到八点", "DATE"),
+            ("明天晚上六点，半到八点", "TIME"),
+            ("明天晚上六点到八点，三十分", "TIME"),
+            ("明天早上七点到八点。30分", "TIME"),
+            ("明天上午1 0点到11点", "TIME"),
+            ("明天上午1，0点到11点", "TIME"),
+            ("明天06:0，0到08:00", "TIME"),
         ):
             with self.subTest(transcript=transcript):
                 self.assertEqual(query_preview(transcript, now=TODAY), error_wire(reason))

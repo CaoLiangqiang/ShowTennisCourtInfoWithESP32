@@ -124,9 +124,11 @@ enum class VoicePage { Idle, Record, Send, Confirm, Error };
 static VoicePage voicePage = VoicePage::Idle;
 static bool pendingVoiceUpload = false;
 static char spokenDate[11] = {};
+static const char *spokenWeekday = nullptr;
 static TimeRange spokenRange = {};
 static TimeRange temporaryRange = {};
 static const char *voiceErrorLabel = nullptr;
+static const char *voiceErrorDetail = nullptr;
 #endif
 
 static TimeRange viewRange() {
@@ -247,9 +249,11 @@ static void drawVoicePage() {
   addLabel("VOICE", 16, 7, 130, LV_TEXT_ALIGN_LEFT, true);
   if (voicePage == VoicePage::Confirm) {
     char window[16];
+    char dateLabel[16];
     snprintf(window, sizeof(window), "%02u:00-%02u:00", spokenRange.start, spokenRange.end);
+    snprintf(dateLabel, sizeof(dateLabel), "%s %s", spokenDate, spokenWeekday);
     addLabel("绿茵网球中心", 16, 77, 368, LV_TEXT_ALIGN_CENTER);
-    addLabel(spokenDate, 16, 121, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel(dateLabel, 16, 121, 368, LV_TEXT_ALIGN_CENTER);
     addLabel(window, 16, 165, 368, LV_TEXT_ALIGN_CENTER);
     addLabel("TAP BACK", 16, 271, 150);
     addLabel("HOLD OK", 216, 271, 168, LV_TEXT_ALIGN_RIGHT);
@@ -263,7 +267,10 @@ static void drawVoicePage() {
   } else if (voicePage == VoicePage::Send) {
     addLabel("WAIT", 16, 122, 368, LV_TEXT_ALIGN_CENTER);
   } else {
-    addLabel(voiceErrorLabel, 16, 122, 368, LV_TEXT_ALIGN_CENTER);
+    addLabel(voiceErrorLabel, 16, 108, 368, LV_TEXT_ALIGN_CENTER);
+    if (voiceErrorDetail != nullptr) {
+      addLabel(voiceErrorDetail, 16, 146, 368, LV_TEXT_ALIGN_CENTER);
+    }
     addLabel("TAP BACK", 16, 271, 150);
     addLabel("BOOT RETRY", 212, 271, 172, LV_TEXT_ALIGN_RIGHT);
   }
@@ -860,10 +867,11 @@ static void applySnapshot(const SnapshotPoll &poll) {
 }
 
 #ifdef TENNIS_WITH_VOICE
-static void voiceFailed(const char *label) {
+static void voiceFailed(const char *label, const char *detail) {
   voiceErrorLabel = label;
+  voiceErrorDetail = detail;
   voicePage = VoicePage::Error;
-  Serial.printf("TENNIS_VOICE ERROR %s\n", label);
+  Serial.printf("TENNIS_VOICE ERROR %s%s%s\n", label, detail ? " " : "", detail ? detail : "");
   redraw();
 }
 
@@ -875,13 +883,13 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
   tennis_voice::clearCapture();
   if (!current || poll.error != nullptr || poll.status != HTTP_CODE_OK) {
     Serial.printf("TENNIS_VOICE HTTP %d\n", poll.status);
-    voiceFailed("VOICE OFFLINE");
+    voiceFailed("VOICE OFFLINE", nullptr);
     return;
   }
   constexpr char prefix[] = "TENNIS_VOICE1\n";
   const size_t prefixSize = sizeof(prefix) - 1;
   if (poll.length < prefixSize || memcmp(poll.body, prefix, prefixSize) != 0) {
-    voiceFailed("BAD REPLY");
+    voiceFailed("SAY AGAIN", nullptr);
     return;
   }
   const uint8_t *line = poll.body + prefixSize;
@@ -889,18 +897,19 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
   if (length == 23 && memcmp(line, "GREEN,", 6) == 0 && line[16] == ',' && line[19] == ',' &&
       line[22] == '\n' && asciiDigit(line[17]) && asciiDigit(line[18]) &&
       asciiDigit(line[20]) && asciiDigit(line[21])) {
-    for (size_t i = 0; i < 10; ++i) {
-      if ((i == 4 || i == 7) ? line[i + 6] != '-' : !asciiDigit(line[i + 6])) {
-        voiceFailed("BAD DATE");
-        return;
-      }
-    }
     const TimeRange range = {
         static_cast<uint8_t>((line[17] - '0') * 10 + line[18] - '0'),
         static_cast<uint8_t>((line[20] - '0') * 10 + line[21] - '0')};
+    char date[11] = {};
+    memcpy(date, line + 6, 10);
+    const char *weekday = tennis_calendar::weekdayLabel(date);
+    if (weekday == nullptr) {
+      voiceFailed("SAY AGAIN", "DATE");
+      return;
+    }
     if (range.valid()) {
-      memcpy(spokenDate, line + 6, 10);
-      spokenDate[10] = 0;
+      memcpy(spokenDate, date, sizeof(spokenDate));
+      spokenWeekday = weekday;
       spokenRange = range;
       voicePage = VoicePage::Confirm;
       Serial.printf("TENNIS_VOICE CHECK GREEN %s %02u %02u\n", spokenDate, range.start, range.end);
@@ -909,17 +918,17 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
     }
   }
   if (bodyEquals(line, length, "ERROR,VENUE\n")) {
-    voiceFailed("TRY GREEN");
+    voiceFailed("SAY AGAIN", "GREEN");
   } else if (bodyEquals(line, length, "ERROR,DATE\n")) {
-    voiceFailed("SAY A DATE");
+    voiceFailed("SAY AGAIN", "DATE");
   } else if (bodyEquals(line, length, "ERROR,TIME\n")) {
-    voiceFailed("SAY AM OR PM");
+    voiceFailed("SAY AGAIN", "AM/PM + HOURS");
   } else if (bodyEquals(line, length, "ERROR,BUSY\n")) {
-    voiceFailed("BUSY");
+    voiceFailed("BUSY", nullptr);
   } else if (bodyEquals(line, length, "ERROR,UNAVAILABLE\n")) {
-    voiceFailed("VOICE OFFLINE");
+    voiceFailed("VOICE OFFLINE", nullptr);
   } else {
-    voiceFailed("SAY AGAIN");
+    voiceFailed("SAY AGAIN", nullptr);
   }
 }
 
@@ -945,12 +954,13 @@ static void serviceVoice() {
     if (stablePressed && configLoaded && rangePage == RangePage::Calendar && qrPixels == nullptr &&
         (voicePage == VoicePage::Idle || voicePage == VoicePage::Error || voicePage == VoicePage::Confirm)) {
       if (WiFi.status() != WL_CONNECTED || snapshotTask == nullptr) {
-        voiceFailed("VOICE OFFLINE");
+        voiceFailed("VOICE OFFLINE", nullptr);
       } else if (tennis_voice::startCapture()) {
         voicePage = VoicePage::Record;
         previousState = CaptureState::Idle;
       } else {
-        voiceFailed("MIC ERROR");
+        tennis_voice::clearCapture();
+        voiceFailed("MIC ERROR", nullptr);
       }
     } else if (!stablePressed && voicePage == VoicePage::Record) {
       tennis_voice::stopCapture();
@@ -967,7 +977,7 @@ static void serviceVoice() {
     redraw();
   } else if (state == CaptureState::Error) {
     tennis_voice::clearCapture();
-    voiceFailed("SAY AGAIN");
+    voiceFailed("SAY AGAIN", nullptr);
   } else if (state != previousState) {
     previousState = state;
     if (state == CaptureState::Recording) {
@@ -1002,7 +1012,7 @@ static void serviceNetwork() {
     if (pendingVoiceUpload) {
       pendingVoiceUpload = false;
       tennis_voice::clearCapture();
-      voiceFailed("VOICE OFFLINE");
+      voiceFailed("VOICE OFFLINE", nullptr);
     }
 #endif
     if (wasConnected) {
