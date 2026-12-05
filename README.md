@@ -39,7 +39,7 @@ cd ESP32-S3-RLCD-4.2
 
 [Tennis VPS 联调示例](examples/arduino/Tennis_RLCD_VPS/README.md)通过本机 SSH 和 USB 串口转发真实登录码与查询状态。
 
-[Tennis Wi-Fi 直连示例](examples/arduino/Tennis_RLCD_Direct/Tennis_RLCD_Direct.ino)通过 Wi-Fi 请求 VPS 的 HTTPS 快照，显示绿茵余场与采集时间。首次配网使用 [USB 配网工具](examples/arduino/Tennis_RLCD_Direct/tools/provision.py)。
+[Tennis Wi-Fi 直连示例](examples/arduino/Tennis_RLCD_Direct/Tennis_RLCD_Direct.ino)通过 Wi-Fi 请求 VPS 的 HTTPS 快照，显示绿茵余场与采集时间。微信登录失效后，屏幕可显示 VPS 官方微信窗口的二维码。本人通过手机微信确认后，屏幕清除二维码并等待新一轮余场。首次配网使用 [USB 配网工具](examples/arduino/Tennis_RLCD_Direct/tools/provision.py)，服务器设置见 [VPS 运维手册](docs/tennis-vps-operations.md)。
 
 | Arduino IDE 菜单项 | 非触摸版配置 |
 | --- | --- |

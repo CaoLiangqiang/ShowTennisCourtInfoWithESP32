@@ -1,8 +1,7 @@
 # 网球余场直连屏：VPS 迁移与运维手册
 
-本手册交接的是 `Tennis_RLCD_Direct`：开发板通过 2.4 GHz Wi-Fi，以 HTTPS
-拉取六行、只读的余场快照。它**不**负责预订、付款、读取聊天记录，不能绕过
-微信登录；采集始终来自操作员已在官方 Linux 微信客户端中完成登录的私有桌面。
+开发板通过 2.4 GHz Wi-Fi 访问 VPS 的认证 HTTPS 接口，获取余场和微信登录状态。
+采集使用操作员在官方 Linux 微信客户端中已登录的私有桌面。
 
 适用对象是已有 `tennis-monitor.service` 和 `tennis-wechat-2g.service` 的 VPS，或
 持有私有迁移包、按受控源码重建同一套服务的操作员。文中的示例账户是 Ubuntu 22.04 上的
@@ -246,6 +245,21 @@ POST；未经 Bearer 的 GET 应返回 `401`。
 验证时屏幕应依次显示连接 Wi-Fi、连接服务器，随后显示六行余场文本；网络或服务
 不可用时应显示“余场数据未取得”，而不是旧的、不确定时效的库存。不要为方便测试
 把 CA 验证关闭。
+
+## 微信掉线后从屏幕恢复登录
+
+VPS 的登录恢复模式使用 `zbarimg` 与 `qrencode`。在 Ubuntu 部署机上安装 `zbar-tools`
+和 `qrencode`，将显示服务配置中的 `TENNIS_DISPLAY_WECHAT_RECOVERY` 设为 `1`，再重启
+`tennis-display-direct.service`。直接运行 `serve_snapshot.py` 的现有服务使用等效的
+`--wechat-recovery` 参数。Nginx 转发原有 `Authorization` 和 `X-Tennis-Display` 请求头，
+HTTPS 路径、首次配网和板端凭据沿用原设置。[ZBar 解码工具文档](https://github.com/ZBar/ZBar/blob/master/doc/ref/zbarimg.xml)
+
+1. VPS 在专用桌面上识别“已退出”提示与 `Switch Account`，自动进入官方扫码页。自动点击只适用于本次校验的英文提示、控件位置和窗口尺寸。若客户端界面改动后停在等待页，用私有桌面查看器核对官方微信当前界面。
+2. 开发板显示已验证的官方二维码。用手机微信扫一扫，并在手机上确认。
+3. VPS 识别到微信主窗口后，开发板清除二维码并显示“等待采集”。服务器启动新一轮绿茵采集，收到登录后的新快照时自动返回余场页。
+4. 每次验证到官方登录二维码后，设备获得 12 秒显示期限。继续识别到官方二维码时自动续期。二维码消失、连接中断或窗口身份无法确认时，设备清除二维码。
+
+真实二维码只在 VPS 和已认证开发板的内存里处理，HTTPS 响应标为 `no-store`。开发板通过 Wi-Fi 直接读取 VPS，日常扫码恢复登录时仅需开发板和手机。VPS 服务维护继续使用操作员自己的 SSH 凭据。
 
 ## 6. 日常检查、故障定位与迁移回退
 

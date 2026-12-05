@@ -19,7 +19,7 @@ class XImage(c.Structure):
     ]
 
 
-def window_size(handle):
+def window_size(handle, expected):
     props = subprocess.check_output(
         ["xprop", "-id", handle, "WM_CLASS"], text=True, timeout=5
     ).lower()
@@ -28,8 +28,8 @@ def window_size(handle):
     info = subprocess.check_output(["xwininfo", "-id", handle], text=True, timeout=5)
     width = int(re.search(r"(?m)^\s*Width: (\d+)$", info).group(1))
     height = int(re.search(r"(?m)^\s*Height: (\d+)$", info).group(1))
-    if (width, height) != (292, 396) or "Map State: IsViewable" not in info:
-        raise ValueError("Selected window is not the calibrated visible WeChat login window")
+    if (width, height) != expected or "Map State: IsViewable" not in info:
+        raise ValueError("Selected window is not the calibrated visible WeChat window")
     return width, height
 
 
@@ -84,10 +84,16 @@ def png_chunk(tag, data):
 
 if __name__ == "__main__":
     try:
-        handle = sys.argv[1]
+        arguments = sys.argv[1:]
+        if len(arguments) == 1:
+            handle, expected = arguments[0], (292, 396)
+        elif len(arguments) == 2 and arguments[0] == "--logout-notice":
+            handle, expected = arguments[1], (294, 173)
+        else:
+            raise ValueError("Expected an X11 window ID and optional logout-notice mode")
         if not re.fullmatch(r"0x[0-9a-f]+", handle):
             raise ValueError("Expected an X11 window ID")
-        width, height = window_size(handle)
+        width, height = window_size(handle, expected)
         rows = capture(int(handle, 16), width, height)
         header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
         output = sys.stdout.buffer

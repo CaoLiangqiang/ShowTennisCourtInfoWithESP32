@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -15,13 +16,19 @@ namespace {
 
 constexpr int kScreenWidth = 400;
 constexpr int kScreenHeight = 300;
+constexpr int kQrArea = 240;
+constexpr int kQuietModules = 4;
 constexpr size_t kMaxConfigBytes = 3000;
 constexpr size_t kMaxResponseBytes = 900;
 constexpr size_t kMaxCommandBytes = 48;
+constexpr int kMinQrModules = 21;
+constexpr int kMaxQrModules = 69;
+constexpr size_t kMaxQrFrameBytes = kMaxQrModules * ((kMaxQrModules + 7) / 8);
 constexpr uint32_t kSerialFrameTimeoutMs = 5000;
 constexpr uint32_t kWiFiConnectTimeoutMs = 15000;
 constexpr uint32_t kWiFiRetryMs = 5000;
-constexpr uint32_t kPollIntervalMs = 30000;
+constexpr uint32_t kNormalPollIntervalMs = 15000;
+constexpr uint32_t kRecoveryPollIntervalMs = 4000;
 constexpr uint32_t kHttpTimeoutMs = 8000;
 constexpr uint32_t kBodyIdleTimeoutMs = 750;
 constexpr char kPreferencesNamespace[] = "tennis";
@@ -30,8 +37,18 @@ constexpr char kPreferencesKey[] = "packed";
 static DisplayPort rlcd(12, 11, 5, 40, 41, kScreenWidth, kScreenHeight);
 static Preferences preferences;
 static lv_obj_t *page = nullptr;
+static lv_image_dsc_t qrImage = {};
 
-enum class UiState { WaitingConfig, ConnectingWiFi, ConnectingServer, NoData, Data };
+enum class UiState {
+  WaitingConfig,
+  ConnectingWiFi,
+  ConnectingServer,
+  NoData,
+  WaitLogin,
+  WaitStock,
+  Unavailable,
+  Data,
+};
 enum class RxMode { Line, DiscardLine, ConfigFrame };
 
 struct Config {
@@ -51,12 +68,19 @@ static bool pendingImmediatePoll = false;
 static uint32_t wifiAttemptAt = 0;
 static uint32_t wifiRetryAt = 0;
 static uint32_t lastPollAt = 0;
+static uint32_t responseHash = 0;
+static size_t responseLength = 0;
 
 static Config config;
 static char packedConfig[kMaxConfigBytes + 1] = {};
 static char configValidation[kMaxConfigBytes + 1] = {};
 static char responseText[kMaxResponseBytes + 1] = {};
 static char *responseFields[6] = {};
+static uint8_t qrRows[kMaxQrFrameBytes] = {};
+static uint16_t *qrPixels = nullptr;
+static int qrModules = 0;
+static int qrSize = 0;
+static uint32_t qrExpiresAt = 0;
 
 static RxMode rxMode = RxMode::Line;
 static char commandBuffer[kMaxCommandBytes + 1] = {};
@@ -135,6 +159,12 @@ static const char *waitingMessage() {
       return "连接服务器";
     case UiState::NoData:
       return "余场数据未取得";
+    case UiState::WaitLogin:
+      return "等待手机微信扫码";
+    case UiState::WaitStock:
+      return "微信已登录，等待采集";
+    case UiState::Unavailable:
+      return "服务暂不可用，正在重试";
     default:
       return "余场数据未取得";
   }
@@ -149,9 +179,23 @@ static void drawWaitingPage() {
   addLabel("Wi-Fi 直连 HTTPS 快照", 16, 232, 368);
 }
 
+static void drawQrPage() {
+  preparePage();
+  drawBar(0, 32);
+  addLabel("扫码登录", 16, 6, 180, LV_TEXT_ALIGN_LEFT, true);
+  addLabel("手机微信确认", 226, 6, 158, LV_TEXT_ALIGN_RIGHT, true);
+
+  lv_obj_t *image = lv_image_create(page);
+  lv_image_set_src(image, &qrImage);
+  lv_obj_set_pos(image, (kScreenWidth - qrSize) / 2, 35 + (kQrArea - qrSize) / 2);
+  addLabel("Wi-Fi 直连 HTTPS", 16, 278, 368, LV_TEXT_ALIGN_CENTER);
+}
+
 static void redrawLocked() {
   lv_obj_clean(page);
-  if (hasData) {
+  if (qrPixels != nullptr) {
+    drawQrPage();
+  } else if (hasData) {
     drawDataPage();
   } else {
     drawWaitingPage();
@@ -170,10 +214,42 @@ static void clearData() {
   memset(responseText, 0, sizeof(responseText));
   memset(responseFields, 0, sizeof(responseFields));
   hasData = false;
+  responseHash = 0;
+  responseLength = 0;
+}
+
+static void clearQrLocked() {
+  if (qrPixels != nullptr) {
+    volatile uint16_t *pixel = qrPixels;
+    const size_t pixels = static_cast<size_t>(qrSize) * qrSize;
+    for (size_t i = 0; i < pixels; ++i) {
+      pixel[i] = 0;
+    }
+    heap_caps_free(qrPixels);
+    qrPixels = nullptr;
+    qrImage = {};
+  }
+  memset(qrRows, 0, sizeof(qrRows));
+  qrModules = 0;
+  qrSize = 0;
+  qrExpiresAt = 0;
+}
+
+static void clearQr(bool redrawPage = true) {
+  if (qrPixels == nullptr) {
+    return;
+  }
+  if (Lvgl_lock(-1)) {
+    clearQrLocked();
+    if (redrawPage) {
+      redrawLocked();
+    }
+    Lvgl_unlock();
+  }
 }
 
 static void setUiState(UiState state, bool eraseData = false) {
-  const bool needsRedraw = uiState != state || (eraseData && hasData);
+  const bool needsRedraw = (!hasData && uiState != state) || (eraseData && hasData);
   uiState = state;
   if (eraseData) {
     clearData();
@@ -353,7 +429,21 @@ static bool saveConfigFrame() {
   return true;
 }
 
-static bool installResponse(const uint8_t *body, size_t length) {
+static bool validQrModules(uint32_t modules) {
+  return modules >= kMinQrModules && modules <= kMaxQrModules && (modules % 4) == 1;
+}
+
+static uint32_t hashResponse(const uint8_t *body, size_t length) {
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < length; ++i) {
+    hash ^= body[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+static bool installResponse(const uint8_t *body, size_t length, bool *changed) {
+  *changed = false;
   if (length == 0 || length > kMaxResponseBytes || !validUtf8(body, length, true)) {
     return false;
   }
@@ -364,25 +454,135 @@ static bool installResponse(const uint8_t *body, size_t length) {
   if (effectiveLength == 0 || body[effectiveLength - 1] == '\n') {
     return false;
   }
-  memcpy(responseText, body, effectiveLength);
-  responseText[effectiveLength] = 0;
-  char *field = responseText;
+  uint8_t candidate[kMaxResponseBytes + 1] = {};
+  memcpy(candidate, body, effectiveLength);
+  char *field = reinterpret_cast<char *>(candidate);
   for (int i = 0; i < 5; ++i) {
-    responseFields[i] = field;
     char *newline = strchr(field, '\n');
     if (newline == nullptr || newline == field) {
-      clearData();
       return false;
     }
     *newline = 0;
     field = newline + 1;
   }
   if (*field == 0 || strchr(field, '\n') != nullptr) {
-    clearData();
     return false;
+  }
+  const uint32_t hash = hashResponse(body, length);
+  if (hasData && responseLength == length && responseHash == hash) {
+    return true;
+  }
+  memcpy(responseText, candidate, effectiveLength + 1);
+  field = responseText;
+  for (int i = 0; i < 5; ++i) {
+    responseFields[i] = field;
+    field += strlen(field) + 1;
   }
   responseFields[5] = field;
   hasData = true;
+  responseHash = hash;
+  responseLength = length;
+  *changed = true;
+  return true;
+}
+
+static bool qrPaddingIsClear(const uint8_t *frame, uint32_t modules) {
+  const size_t rowBytes = (modules + 7) / 8;
+  const int remainder = modules % 8;
+  if (remainder == 0) {
+    return true;
+  }
+  const uint8_t unusedMask = static_cast<uint8_t>((1u << (8 - remainder)) - 1u);
+  for (uint32_t row = 0; row < modules; ++row) {
+    if ((frame[row * rowBytes + rowBytes - 1] & unusedMask) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool installQrResponse(const uint8_t *body, size_t length) {
+  constexpr char kPrefix[] = "TENNIS_QR ";
+  if (length <= sizeof(kPrefix) || memcmp(body, kPrefix, sizeof(kPrefix) - 1) != 0) {
+    return false;
+  }
+  const uint8_t *newline = static_cast<const uint8_t *>(
+      memchr(body + sizeof(kPrefix) - 1, '\n', length - (sizeof(kPrefix) - 1)));
+  if (newline == nullptr) {
+    return false;
+  }
+  char header[32] = {};
+  const size_t headerLength = static_cast<size_t>(newline - body);
+  if (headerLength >= sizeof(header)) {
+    return false;
+  }
+  memcpy(header, body, headerLength);
+  const char *cursor = header + sizeof(kPrefix) - 1;
+  const char *end = nullptr;
+  size_t modules = 0;
+  size_t ttlMs = 0;
+  if (!parseUnsigned(cursor, &end, &modules) || *end != ' ' ||
+      !parseUnsigned(end + 1, &end, &ttlMs) || *end != 0 || !validQrModules(modules) ||
+      ttlMs < 1 || ttlMs > 45000) {
+    return false;
+  }
+  const size_t frameLength = modules * ((modules + 7) / 8);
+  const uint8_t *frame = newline + 1;
+  if (length - headerLength - 1 != frameLength || !qrPaddingIsClear(frame, modules)) {
+    return false;
+  }
+  if (qrPixels != nullptr && qrModules == static_cast<int>(modules) &&
+      memcmp(qrRows, frame, frameLength) == 0) {
+    qrExpiresAt = millis() + static_cast<uint32_t>(ttlMs);
+    return true;
+  }
+
+  const int modulePixels = kQrArea / (static_cast<int>(modules) + 2 * kQuietModules);
+  if (modulePixels <= 0) {
+    return false;
+  }
+  const int size = (static_cast<int>(modules) + 2 * kQuietModules) * modulePixels;
+  const size_t pixelCount = static_cast<size_t>(size) * size;
+  auto *newPixels = static_cast<uint16_t *>(
+      heap_caps_malloc(pixelCount * sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+  if (newPixels == nullptr) {
+    return false;
+  }
+  memset(newPixels, 0xff, pixelCount * sizeof(uint16_t));
+  const size_t rowBytes = (modules + 7) / 8;
+  for (size_t row = 0; row < modules; ++row) {
+    for (size_t col = 0; col < modules; ++col) {
+      if ((frame[row * rowBytes + col / 8] & (0x80 >> (col % 8))) == 0) {
+        continue;
+      }
+      const int x = (static_cast<int>(col) + kQuietModules) * modulePixels;
+      const int y = (static_cast<int>(row) + kQuietModules) * modulePixels;
+      for (int dy = 0; dy < modulePixels; ++dy) {
+        memset(newPixels + (y + dy) * size + x, 0, modulePixels * sizeof(uint16_t));
+      }
+    }
+  }
+  if (!Lvgl_lock(-1)) {
+    heap_caps_free(newPixels);
+    return false;
+  }
+  clearData();
+  clearQrLocked();
+  memcpy(qrRows, frame, frameLength);
+  qrModules = static_cast<int>(modules);
+  qrSize = size;
+  qrPixels = newPixels;
+  qrExpiresAt = millis() + static_cast<uint32_t>(ttlMs);
+  qrImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+  qrImage.header.cf = LV_COLOR_FORMAT_RGB565;
+  qrImage.header.w = qrSize;
+  qrImage.header.h = qrSize;
+  qrImage.header.stride = qrSize * sizeof(uint16_t);
+  qrImage.data_size = pixelCount * sizeof(uint16_t);
+  qrImage.data = reinterpret_cast<const uint8_t *>(qrPixels);
+  uiState = UiState::WaitLogin;
+  redrawLocked();
+  Lvgl_unlock();
   return true;
 }
 
@@ -397,34 +597,65 @@ static void beginWiFi() {
   setUiState(UiState::ConnectingWiFi, true);
 }
 
+static bool bodyEquals(const uint8_t *body, size_t length, const char *text) {
+  const size_t textLength = strlen(text);
+  return length == textLength && memcmp(body, text, length) == 0;
+}
+
+static void showRecoveryState(UiState state) {
+  const bool hadQr = qrPixels != nullptr;
+  const bool stateChanged = uiState != state;
+  clearQr(false);
+  setUiState(state, true);
+  if (hadQr && !stateChanged) {
+    redraw();
+  }
+}
+
+static uint32_t currentHttpTimeoutMs() {
+  if (qrPixels == nullptr) {
+    return kHttpTimeoutMs;
+  }
+  const uint32_t now = millis();
+  if (static_cast<int32_t>(now - qrExpiresAt) >= 0) {
+    return 1;
+  }
+  const uint32_t remaining = qrExpiresAt - now;
+  return remaining > 250 ? min(kHttpTimeoutMs, remaining - 250) : 1;
+}
+
 static void pollEndpoint() {
-  setUiState(UiState::ConnectingServer, true);
+  if (!hasData && qrPixels == nullptr) {
+    setUiState(UiState::ConnectingServer);
+  }
+  const uint32_t requestTimeoutMs = currentHttpTimeoutMs();
   WiFiClientSecure client;
   client.setCACert(config.caCert);
-  client.setTimeout(kHttpTimeoutMs);
+  client.setTimeout(requestTimeoutMs);
 
   HTTPClient http;
   http.useHTTP10(true);
-  http.setConnectTimeout(kHttpTimeoutMs);
-  http.setTimeout(kHttpTimeoutMs);
+  http.setConnectTimeout(requestTimeoutMs);
+  http.setTimeout(requestTimeoutMs);
   if (!http.begin(client, config.endpoint)) {
     printError("HTTPS_BEGIN");
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::NoData);
     return;
   }
   http.addHeader("Authorization", String("Bearer ") + config.bearerToken);
+  http.addHeader("X-Tennis-Display", "1");
   const int status = http.GET();
   if (status <= 0) {
     printError("HTTPS_REQUEST");
     http.end();
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::NoData);
     return;
   }
   Serial.print("TENNIS_HTTP ");
   Serial.println(status);
   if (status != HTTP_CODE_OK) {
     http.end();
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::Unavailable);
     return;
   }
 
@@ -432,7 +663,7 @@ static void pollEndpoint() {
   if (contentLength > static_cast<int>(kMaxResponseBytes)) {
     printError("HTTP_BODY_SIZE");
     http.end();
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::Unavailable);
     return;
   }
 
@@ -459,7 +690,7 @@ static void pollEndpoint() {
       complete = true;
       break;
     }
-    if (millis() - lastByteAt >= kBodyIdleTimeoutMs) {
+    if (millis() - lastByteAt >= min(kBodyIdleTimeoutMs, requestTimeoutMs)) {
       complete = contentLength < 0;
       break;
     }
@@ -469,16 +700,41 @@ static void pollEndpoint() {
 
   if (tooLarge || !complete) {
     printError(tooLarge ? "HTTP_BODY_SIZE" : "HTTP_BODY_TIMEOUT");
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::NoData);
     return;
   }
-  if (!installResponse(body, received)) {
+  if (received >= 10 && memcmp(body, "TENNIS_QR ", 10) == 0) {
+    if (!installQrResponse(body, received)) {
+      printError("QR_PAYLOAD");
+      showRecoveryState(UiState::Unavailable);
+    }
+    return;
+  }
+  if (bodyEquals(body, received, "TENNIS_WAIT_LOGIN\n")) {
+    showRecoveryState(UiState::WaitLogin);
+    return;
+  }
+  if (bodyEquals(body, received, "TENNIS_WAIT_STOCK\n")) {
+    showRecoveryState(UiState::WaitStock);
+    return;
+  }
+  if (bodyEquals(body, received, "TENNIS_UNAVAILABLE\n")) {
+    showRecoveryState(UiState::Unavailable);
+    return;
+  }
+  bool changed = false;
+  if (!installResponse(body, received, &changed)) {
     printError("HTTP_BODY_FORMAT");
-    setUiState(UiState::NoData, true);
+    showRecoveryState(UiState::Unavailable);
     return;
   }
+  const bool hadQr = qrPixels != nullptr;
+  clearQr(false);
+  const bool needsRedraw = changed || hadQr || uiState != UiState::Data;
   uiState = UiState::Data;
-  redraw();
+  if (needsRedraw) {
+    redraw();
+  }
 }
 
 static void serviceNetwork() {
@@ -490,6 +746,7 @@ static void serviceNetwork() {
     if (wasConnected) {
       wasConnected = false;
       pendingImmediatePoll = false;
+      clearQr(false);
       setUiState(UiState::ConnectingWiFi, true);
     }
     if (!wifiStarted || now - wifiAttemptAt >= kWiFiConnectTimeoutMs) {
@@ -509,7 +766,9 @@ static void serviceNetwork() {
     pendingImmediatePoll = true;
     configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org");
   }
-  if (pendingImmediatePoll || now - lastPollAt >= kPollIntervalMs) {
+  const uint32_t pollInterval = (qrPixels != nullptr || !hasData) ?
+      kRecoveryPollIntervalMs : kNormalPollIntervalMs;
+  if (pendingImmediatePoll || now - lastPollAt >= pollInterval) {
     pendingImmediatePoll = false;
     lastPollAt = now;
     pollEndpoint();
@@ -541,8 +800,16 @@ static void handleLine() {
       Serial.println("TENNIS_INFO NO_CONFIG");
     } else if (WiFi.status() != WL_CONNECTED) {
       Serial.println("TENNIS_INFO WIFI_CONNECTING");
+    } else if (qrPixels != nullptr) {
+      Serial.println("TENNIS_INFO QR");
     } else if (hasData) {
       Serial.println("TENNIS_INFO DATA_OK");
+    } else if (uiState == UiState::WaitLogin) {
+      Serial.println("TENNIS_INFO WAIT_LOGIN");
+    } else if (uiState == UiState::WaitStock) {
+      Serial.println("TENNIS_INFO WAIT_STOCK");
+    } else if (uiState == UiState::Unavailable) {
+      Serial.println("TENNIS_INFO UNAVAILABLE");
     } else {
       Serial.println("TENNIS_INFO NO_DATA");
     }
@@ -611,6 +878,18 @@ static void expireSerialFrame() {
   }
 }
 
+static void expireQr() {
+  if (qrPixels == nullptr || static_cast<int32_t>(millis() - qrExpiresAt) < 0) {
+    return;
+  }
+  const bool stateChanged = uiState != UiState::WaitLogin;
+  clearQr(false);
+  setUiState(UiState::WaitLogin, true);
+  if (!stateChanged) {
+    redraw();
+  }
+}
+
 }  // namespace
 
 void setup() {
@@ -633,8 +912,11 @@ void setup() {
 
 void loop() {
   expireSerialFrame();
+  expireQr();
   consumeSerial();
   expireSerialFrame();
+  expireQr();
   serviceNetwork();
+  expireQr();
   delay(2);
 }

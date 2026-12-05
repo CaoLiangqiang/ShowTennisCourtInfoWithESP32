@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Serve the latest safe six-line Tennis display snapshot over authenticated HTTPS.
+"""Serve authenticated Tennis snapshots and optional WeChat login recovery.
 
 The collector publishes ``{"captured_at": "...", "lines": [six strings]}``
-by atomically replacing --snapshot.  This process only reads that file; it never
-opens the collector database or contacts a remote service.
+by atomically replacing --snapshot.  Login recovery reads the locally verified
+official client window, with QR data held in memory only.
 """
 
 import argparse
@@ -14,13 +14,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import secrets
 import ssl
+import subprocess
 import sys
+import time
 
 
 MAX_SNAPSHOT_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 899  # The display protocol allows fewer than 900 bytes.
 FRESH_FOR = timedelta(minutes=35)
 SNAPSHOT_PATH = "/v1/snapshot"
+DISPLAY_HEADER = "X-Tennis-Display"
+TEXT = "text/plain; charset=utf-8"
+QR_DISPLAY_LEASE_MS = 12000
+RECOVERY_RETRY_SECONDS = 90
 
 
 class SnapshotUnavailable(ValueError):
@@ -78,7 +84,7 @@ def validate_lines(value):
     return payload
 
 
-def load_fresh_snapshot(path, now=None):
+def load_fresh_snapshot(path, now=None, not_before=None):
     """Return a response body only when the atomically published snapshot is fresh."""
     try:
         document = json.loads(read_bounded(path, MAX_SNAPSHOT_BYTES).decode("utf-8"))
@@ -91,7 +97,7 @@ def load_fresh_snapshot(path, now=None):
     if current_time.tzinfo is None or current_time.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     age = current_time.astimezone(timezone.utc) - captured_at
-    if age < timedelta(0) or age > FRESH_FOR:
+    if age < timedelta(0) or age > FRESH_FOR or (not_before is not None and captured_at < not_before):
         raise SnapshotUnavailable("snapshot is stale")
     return validate_lines(document.get("lines"))
 
@@ -105,14 +111,67 @@ def is_loopback_host(host):
         return False
 
 
+def request_green_collection():
+    try:
+        subprocess.run(["systemctl", "--user", "start", "--no-block",
+                        "tennis-display-green-collect.service"],
+                       check=True, timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        print("Could not schedule post-login Green collection", file=sys.stderr)
+
+
+class DisplayRecovery:
+    def __init__(self, login_reader, *, request_collection=request_green_collection,
+                 monotonic=time.monotonic, wall_clock=lambda: datetime.now(timezone.utc)):
+        self.login_reader = login_reader
+        self.request_collection = request_collection
+        self.monotonic = monotonic
+        self.wall_clock = wall_clock
+        self.saw_login = False
+        self.snapshot_not_before = None
+        self.next_collection_at = 0.0
+
+    @staticmethod
+    def qr_response(modules, bits):
+        if not 21 <= modules <= 69 or modules % 4 != 1 or len(bits) != modules * ((modules + 7) // 8):
+            return b"TENNIS_WAIT_LOGIN\n", TEXT
+        return (f"TENNIS_QR {modules} {QR_DISPLAY_LEASE_MS}\n".encode("ascii") + bits,
+                "application/octet-stream")
+
+    def response(self, snapshot_path):
+        state, modules, bits = self.login_reader.read()
+        now = self.monotonic()
+        if state == "login":
+            self.saw_login = True
+            return self.qr_response(modules, bits)
+        if state != "ready":
+            return b"TENNIS_UNAVAILABLE\n", TEXT
+
+        current_time = self.wall_clock()
+        if self.saw_login:
+            self.saw_login = False
+            self.snapshot_not_before = current_time
+            self.next_collection_at = now
+        try:
+            snapshot = load_fresh_snapshot(snapshot_path, now=current_time, not_before=self.snapshot_not_before)
+        except SnapshotUnavailable:
+            if self.snapshot_not_before is not None and now >= self.next_collection_at:
+                self.next_collection_at = now + RECOVERY_RETRY_SECONDS
+                self.request_collection()
+            return b"TENNIS_WAIT_STOCK\n", TEXT
+        self.snapshot_not_before = None
+        return snapshot, TEXT
+
+
 class SnapshotServer(HTTPServer):
     request_queue_size = 4
 
-    def __init__(self, address, handler_class, snapshot_path, token_path, tls_context):
+    def __init__(self, address, handler_class, snapshot_path, token_path, tls_context, recovery=None):
         super().__init__(address, handler_class)
         self.snapshot_path = snapshot_path
         self.token_path = token_path
         self.tls_context = tls_context
+        self.recovery = recovery
 
     def get_request(self):
         connection, address = super().get_request()
@@ -133,9 +192,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Avoid writing credentials or snapshot contents to access logs."""
 
-    def send_plain(self, status, body, headers=None):
+    def send_plain(self, status, body, headers=None, *, content_type=TEXT):
         self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         if headers:
@@ -172,6 +231,10 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 {"WWW-Authenticate": "Bearer"},
             )
             return
+        if self.server.recovery is not None and self.headers.get_all(DISPLAY_HEADER) == ["1"]:
+            body, content_type = self.server.recovery.response(self.server.snapshot_path)
+            self.send_plain(200, body, {DISPLAY_HEADER: "1"}, content_type=content_type)
+            return
         try:
             body = load_fresh_snapshot(self.server.snapshot_path)
         except (OSError, SnapshotUnavailable):
@@ -202,6 +265,8 @@ def build_parser():
                         help="PEM private key for direct TLS")
     parser.add_argument("--allow-http-localhost", action="store_true",
                         help="allow plaintext HTTP only on a loopback address behind a reverse proxy")
+    parser.add_argument("--wechat-recovery", action="store_true",
+                        help="enable authenticated recovery from the dedicated local WeChat session")
     return parser
 
 
@@ -223,8 +288,13 @@ def main(argv=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.cert_file, args.key_file)
+    recovery = None
+    if args.wechat_recovery:
+        from wechat_login import WeChatLoginReader
+
+        recovery = DisplayRecovery(WeChatLoginReader())
     server = SnapshotServer((args.host, args.port), SnapshotHandler,
-                            args.snapshot, args.token_file, context)
+                            args.snapshot, args.token_file, context, recovery)
     protocol = "https" if has_certificate else "http"
     print(f"Serving Tennis snapshot on {protocol}://{args.host}:{args.port}{SNAPSHOT_PATH}",
           file=sys.stderr)

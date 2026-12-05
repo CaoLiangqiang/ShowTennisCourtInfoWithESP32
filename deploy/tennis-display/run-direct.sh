@@ -17,9 +17,15 @@ case "$state_dir" in /*) ;; *) die "TENNIS_DISPLAY_STATE_DIR must be an absolute
 [ -f "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/serve_snapshot.py" ] ||
     die "serve_snapshot.py is missing below TENNIS_DISPLAY_ROOT"
 
+case "${TENNIS_DISPLAY_WECHAT_RECOVERY:-0}" in
+    0) set -- ;;
+    1) set -- --wechat-recovery ;;
+    *) die "TENNIS_DISPLAY_WECHAT_RECOVERY must be 0 or 1" ;;
+esac
+
 exec "$python" "$display_root/examples/arduino/Tennis_RLCD_Direct/tools/serve_snapshot.py" \
     --snapshot "$state_dir/snapshot.json" \
     --token-file "$state_dir/device.token" \
     --host 127.0.0.1 \
     --port 8766 \
-    --allow-http-localhost
+    --allow-http-localhost "$@"
