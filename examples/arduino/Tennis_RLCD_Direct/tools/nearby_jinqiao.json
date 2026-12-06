@@ -1,0 +1,20 @@
+{
+  "center": {"longitude": 121.611336, "latitude": 31.260850},
+  "radius_km": 10,
+  "venues": [
+    {
+      "code": "GREEN",
+      "id": "green-tennis-center",
+      "name": "绿茵网球中心",
+      "longitude": 121.610873,
+      "latitude": 31.256507
+    },
+    {
+      "code": "SECOND",
+      "id": "yuzhou-international",
+      "name": "禹洲国际网球场",
+      "longitude": 121.613318,
+      "latitude": 31.255251
+    }
+  ]
+}

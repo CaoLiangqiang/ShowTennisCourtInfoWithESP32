@@ -227,18 +227,33 @@ class DisplayRecovery:
             return b"TENNIS_WAIT_STOCK\n", TEXT
         return body, TEXT
 
+    def nearby_response(self, calendar_path, query, *, registry_path=None):
+        immediate, current_time, now = self._state_response()
+        if immediate is not None:
+            return immediate
+        from nearby_snapshot import load_nearby_wire
+
+        body, fresh_grid = load_nearby_wire(
+            calendar_path, query, now=current_time, not_before=self.calendar_not_before, registry_path=registry_path,
+        )
+        if self.calendar_not_before is not None and not fresh_grid:
+            self._schedule_collection_if_needed(now, self.calendar_not_before)
+            return b"TENNIS_WAIT_STOCK\n", TEXT
+        return body, TEXT
+
 
 class SnapshotServer(ThreadingHTTPServer):
     request_queue_size = 4
 
     def __init__(self, address, handler_class, snapshot_path, token_path, tls_context, recovery=None,
-                 calendar_path=None, voice_recognizer=None):
+                 calendar_path=None, voice_recognizer=None, nearby_registry_path=None):
         super().__init__(address, handler_class)
         self.snapshot_path = snapshot_path
         self.token_path = token_path
         self.tls_context = tls_context
         self.recovery = recovery
         self.calendar_path = calendar_path
+        self.nearby_registry_path = nearby_registry_path
         self.recovery_lock = Lock()
         self.voice_recognizer = voice_recognizer
         self.voice_lock = Lock()
@@ -310,17 +325,24 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         calendar_values = self.headers.get_all(CALENDAR_HEADER) if display_request else None
         window = None
         detail = None
+        nearby = None
         timetable = False
         if calendar_values and calendar_values != ["1"]:
             from calendar_snapshot import parse_window_header
             from court_detail import parse_detail_header
 
             if len(calendar_values) == 1:
-                window = parse_window_header(calendar_values[0])
-                if window is None:
-                    timetable = calendar_values[0].startswith("4,")
-                    detail = parse_detail_header(calendar_values[0], timetable=timetable)
-            if window is None and detail is None:
+                selector = calendar_values[0]
+                if selector.startswith("5,"):
+                    from nearby_snapshot import parse_nearby_header
+
+                    nearby = parse_nearby_header(selector)
+                else:
+                    window = parse_window_header(selector)
+                    if window is None:
+                        timetable = selector.startswith("4,")
+                        detail = parse_detail_header(selector, timetable=timetable)
+            if window is None and detail is None and nearby is None:
                 self.send_plain(400, b"Invalid calendar window\n")
                 return
             if self.server.recovery is None or self.server.calendar_path is None:
@@ -328,14 +350,24 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                 return
         if (self.server.recovery is not None and self.server.calendar_path is not None
                 and calendar_values):
+            status = 200
             with self.server.recovery_lock:
-                if detail is not None:
+                if nearby is not None:
+                    from calendar_snapshot import CalendarUnavailable
+
+                    try:
+                        body, content_type = self.server.recovery.nearby_response(
+                            self.server.calendar_path, nearby, registry_path=self.server.nearby_registry_path,
+                        )
+                    except CalendarUnavailable:
+                        status, body, content_type = 503, b"Nearby unavailable\n", TEXT
+                elif detail is not None:
                     body, content_type = self.server.recovery.detail_response(
                         self.server.calendar_path, detail, timetable=timetable,
                     )
                 else:
                     body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
-            self.send_plain(200, body, {DISPLAY_HEADER: "1", CALENDAR_HEADER: calendar_values[0]},
+            self.send_plain(status, body, {DISPLAY_HEADER: "1", CALENDAR_HEADER: calendar_values[0]},
                             content_type=content_type)
             return
         if self.server.recovery is not None and display_request:

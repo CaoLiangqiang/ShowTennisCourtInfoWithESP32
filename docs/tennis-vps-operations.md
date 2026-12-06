@@ -373,7 +373,8 @@ systemctl --user disable --now tennis-display-green-collect.timer tennis-display
 | 页面 | 短按 KEY | 长按 KEY 约 0.7 秒 |
 | --- | --- | --- |
 | `CAL` | 选中下一天，最后一天之后回到今天。 | 打开选中日期的场地详情。 |
-| `DETAIL` | 翻到下一片场的时段表，最后一项为 `SET TIME`。 | 返回日历。选中 `SET TIME` 时进入开始时间设置。 |
+| `DETAIL` | 翻到下一片场的时段表，随后到 `NEAR` 和 `SET TIME`。 | 返回日历。选中 `NEAR` 或 `SET TIME` 时打开对应页面。 |
+| `NEAR` | 重新读取同一天、同时段的缓存。 | 返回日历。 |
 | `START` | 开始时间加一小时。 | 确认开始时间，进入结束时间设置。 |
 | `END` | 在开始时间之后调整结束时间。 | 保存并返回日历。 |
 
@@ -504,3 +505,56 @@ PY
 回归「明天」和「周六」时，用 VPS 的北京时间核对具体日期，并分别检查早晚场。未能明确日期或早晚的请求应返回 `ERROR,DATE` 或 `ERROR,TIME`，板端显示 `SAY AGAIN`。只有长按确认才按预览的日期和时段查询。 [相对日期和早晚时段复测](../examples/arduino/Tennis_RLCD_Voice/README.md#2026-12-06-相对日期和早晚时段复测)
 
 如需停用语音，从当前启动配置移除两项语音环境变量或对应的命令行参数，重启显示服务并用开发板验证日历回读。
+
+## 9. 金桥站附近场馆
+
+首版以浦东新区 9 号线金桥站的高德位置 `31.260850, 121.611336` 为中心，使用与场馆目录同坐标系的直线距离筛选 10 公里范围。屏幕覆盖已接入的两家场馆。 [金桥站位置](https://www.amap.com/place/BV10960993)
+
+### 板端使用
+
+1. 在日历短按 `KEY` 选日期，并确认顶部的查询时段。
+2. 长按 `KEY` 进入场地详情，短按到 `NEAR`，再长按打开。
+3. 同一屏对照两家场馆的距离、可订结果、已核实的合计起价和采集时间。两家使用页头所示的同一日期和时段，`CAP` 分别对应各家的观察。短按刷新这一页，长按回到日历。
+
+已确认同一片场覆盖整个时段时显示完整可订片数。只确认至少一小时时显示 `1H OPEN`。只有完整核实无可订时才显示 `NO OPEN`。缺失、过期或有冲突的记录显示未知。价格使用该区间逐小时核实的金额。
+
+### VPS 采集配置
+
+设备通过同一个认证 HTTPS 地址请求 `X-Tennis-Calendar: 5,YYYY-MM-DD,HH,HH`，响应为 `TENNIS_NEAR1`。部署时同时携带 `nearby_snapshot.py` 和同目录的 `nearby_jinqiao.json`。绿茵继续写入日历网格缓存，第二家使用私有运行目录的 `nearby-second-grids.json`。板端串口命令 `TENNIS_NEAR_STATUS` 可核对全部字段。
+
+先确认 `tennis-monitor.service`、绿茵采集和认证 HTTPS 接口在同一 VPS 运行。禹洲使用已实采的私有 `diagnose_scroll_morning.py` 和同目录的 `collect.py`。从本地私有迁移包的 `.local/tennis-nearby/` 取出这两个文件，恢复到 VPS 部署账号下的 `~/.config/tennis/nearby-second/`，目录权限为 `0700`，文件权限为 `0600`。采集器复用 `~/.config/tennis/green-session.json` 及其 `screen_config` 指向的绿茵窗口配置，从中生成 `probe-window.json`。它也复用现有 Tennis 虚拟环境、微信窗口和中英文 OCR 环境。
+
+在 `~/.config/tennis-display/display.env` 更新第二家脚本的绝对路径。下例使用 `ubuntu` 账号。
+
+```sh
+TENNIS_DISPLAY_NEARBY_CAPTURE=/home/ubuntu/.config/tennis/nearby-second/diagnose_scroll_morning.py
+```
+
+把新版显示侧源码部署到 VPS，将 `deploy/tennis-display/tennis-display-nearby-collect.service` 安装到 `~/.config/systemd/user/`。在同目录的 `tennis-display-green-collect.service.d/nearby-after-green.conf` 中写入以下配置。绿茵采集成功退出后，才串行启动第二家。
+
+```ini
+[Unit]
+OnSuccess=tennis-display-nearby-collect.service
+```
+
+重新加载单元并检查依赖。手动验收前先确认绿茵采集处于空闲状态，两家复用同一个受控微信窗口的会话锁。
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart tennis-display-direct.service
+systemctl --user show tennis-display-green-collect.service -p OnSuccess -p ActiveState
+systemctl --user show tennis-display-nearby-collect.service -p LoadState
+```
+
+绿茵空闲时，可用 `systemctl --user start tennis-display-nearby-collect.service` 单独验证第二家。该单元使用现有 Tennis 虚拟环境，将上海当地的次日日期通过 `--date` 交给私有脚本。当前试运行以核实次日 `07:00–08:00` 为发布门槛，并写入同次读到的其他已核实小时。下一步用开发板打开同日期、同时段的 `NEAR`，核对 `TENNIS_NEAR_STATUS` 和当前 VPS 响应。部署凭据及采集私有配置都在 Git 忽略的本地或 VPS 目录保管。
+
+### 2026-12-06 附近页实机对照
+
+开发板从日历选中 `12/07 07:00–08:00`，进入详情后切到 `NEAR`，两家结果同屏显示。串口与认证 HTTPS 响应逐项一致。
+
+| 场馆 | 距金桥站（直线） | 同一小时可订 | 已核实合计起价 | `CAP`（北京时间） |
+| --- | ---: | ---: | ---: | --- |
+| 绿茵网球中心 | 0.485 km | 3 片 | 80 元 | 12/06 19:59:58 |
+| 禹洲国际网球场 | 0.650 km | 1 片 | 100 元 | 12/06 20:24:19 |
+
+禹洲的现行采集配置核对金港路 333 号、网格日期及室外 1 号场的小时边界。该轮核实的禹洲网格只覆盖 `03:00–08:00`，其他日期和时段以各轮实际读取结果为准。

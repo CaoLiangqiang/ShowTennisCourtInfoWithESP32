@@ -275,7 +275,7 @@ void draw(lv_obj_t *page, const Window &request, const Snapshot &snapshot, State
   }
 
   fill(page, 0, 264, kScreenWidth, 2, true);
-  addText(page, settingsSelected ? "TAP FIRST" : hasCourts ? "TAP COURT" : "TAP SET",
+  addText(page, settingsSelected ? "TAP FIRST" : hasCourts && shownIndex + 1 < snapshot.count ? "TAP COURT" : "TAP NEAR",
           16, 274, 156, &lv_font_montserrat_12, LV_TEXT_ALIGN_LEFT, false, true);
   addText(page, settingsSelected ? "HOLD SET" : "HOLD BACK",
           228, 274, 156, &lv_font_montserrat_12, LV_TEXT_ALIGN_RIGHT, false, true);

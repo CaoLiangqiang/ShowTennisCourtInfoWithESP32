@@ -1,0 +1,14 @@
+[Unit]
+Description=Capture the second Jinqiao-area tennis venue
+After=tennis-monitor.service tennis-display-green-collect.service
+Requires=tennis-monitor.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/tennis-display/display.env
+ExecStart=/bin/sh -c 'exec /bin/sh "$${TENNIS_DISPLAY_ROOT:-$$HOME/tennis-display}/deploy/tennis-display/run-nearby-collect.sh"'
+TimeoutStartSec=205s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

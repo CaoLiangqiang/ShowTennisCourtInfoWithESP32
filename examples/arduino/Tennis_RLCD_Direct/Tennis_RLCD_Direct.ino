@@ -11,6 +11,7 @@
 #include "src/app_bsp/lvgl_bsp.h"
 #include "src/CalendarView.h"
 #include "src/DetailView.h"
+#include "src/NearbyView.h"
 #if __has_include("VoiceRecorder.h")
 #include "VoiceRecorder.h"
 #define TENNIS_WITH_VOICE 1
@@ -62,7 +63,8 @@ enum class UiState {
   Data,
 };
 enum class RxMode { Line, DiscardLine, ConfigFrame };
-enum class RangePage { Calendar, Detail, Start, End };
+enum class RangePage { Calendar, Detail, Nearby, Start, End };
+enum class DetailCard { Court, Nearby, Settings };
 
 struct TimeRange {
   uint8_t start;
@@ -85,6 +87,7 @@ struct SnapshotPoll {
   uint32_t networkGeneration;
   TimeRange range;
   char detailDate[11];
+  bool nearby;
   int status;
   const char *error;
   bool oversizedResponse;
@@ -125,7 +128,12 @@ static tennis_detail::State detailState = tennis_detail::State::Loading;
 static uint32_t detailHash = 0;
 static size_t detailLength = 0;
 static int detailIndex = 0;
-static bool detailSettingsSelected = false;
+static DetailCard detailCard = DetailCard::Court;
+static tennis_nearby::Window nearbyWindow = {};
+static tennis_nearby::Snapshot nearbySnapshot = {};
+static tennis_nearby::State nearbyState = tennis_nearby::State::Loading;
+static uint32_t nearbyHash = 0;
+static size_t nearbyLength = 0;
 
 #ifdef TENNIS_WITH_VOICE
 constexpr int kVoicePin = 0;
@@ -251,6 +259,16 @@ static void drawQrPage() {
   addLabel("Wi-Fi 直连 HTTPS", 16, 278, 368, LV_TEXT_ALIGN_CENTER);
 }
 
+static void drawNearbyEntry() {
+  preparePage();
+  drawBar(0, 36);
+  addLabel("NEAR", 16, 7, 125, LV_TEXT_ALIGN_LEFT, true);
+  addLabel("金桥 10 KM", 16, 98, 368, LV_TEXT_ALIGN_CENTER);
+  addLabel(detailWindow.date, 16, 145, 368, LV_TEXT_ALIGN_CENTER);
+  addLabel("TAP SET", 16, 272, 160);
+  addLabel("HOLD OPEN", 212, 272, 172, LV_TEXT_ALIGN_RIGHT);
+}
+
 #ifdef TENNIS_WITH_VOICE
 static void drawVoicePage() {
   preparePage();
@@ -298,7 +316,14 @@ static void redrawLocked() {
   if (qrPixels != nullptr) {
     drawQrPage();
   } else if (rangePage == RangePage::Detail) {
-    tennis_detail::draw(page, detailWindow, detailSnapshot, detailState, detailIndex, detailSettingsSelected);
+    if (detailCard == DetailCard::Nearby) {
+      drawNearbyEntry();
+    } else {
+      tennis_detail::draw(page, detailWindow, detailSnapshot, detailState, detailIndex,
+                          detailCard == DetailCard::Settings);
+    }
+  } else if (rangePage == RangePage::Nearby) {
+    tennis_nearby::draw(page, nearbyWindow, nearbySnapshot, nearbyState);
   } else if (configLoaded && rangePage != RangePage::Calendar) {
     tennis_calendar::drawSettings(page, draftRange.start, draftRange.end,
                                   rangePage == RangePage::End, rangeSaveError);
@@ -759,7 +784,7 @@ static void fetchSnapshot(SnapshotPoll &poll) {
   {
     char calendarHeader[20];
     if (poll.detailDate[0] != 0) {
-      snprintf(calendarHeader, sizeof(calendarHeader), "4,%s,%02u,%02u", poll.detailDate,
+      snprintf(calendarHeader, sizeof(calendarHeader), "%c,%s,%02u,%02u", poll.nearby ? '5' : '4', poll.detailDate,
                poll.range.start, poll.range.end);
     } else {
       snprintf(calendarHeader, sizeof(calendarHeader), "2,%02u,%02u", poll.range.start, poll.range.end);
@@ -882,13 +907,17 @@ static void applySnapshot(const SnapshotPoll &poll) {
   showRecoveryState(UiState::Unavailable);
 }
 
+static bool isRecoveryReply(const SnapshotPoll &poll) {
+  return (poll.length >= 10 && memcmp(poll.body, "TENNIS_QR ", 10) == 0) ||
+      bodyEquals(poll.body, poll.length, "TENNIS_WAIT_LOGIN\n") ||
+      bodyEquals(poll.body, poll.length, "TENNIS_WAIT_STOCK\n");
+}
+
 static void applyDetail(const SnapshotPoll &poll) {
   Serial.printf("TENNIS_DETAIL_HTTP %d\n", poll.status);
   if (poll.error == nullptr && poll.status == HTTP_CODE_OK) {
     const auto *body = poll.body;
-    if ((poll.length >= 10 && memcmp(body, "TENNIS_QR ", 10) == 0) ||
-        bodyEquals(body, poll.length, "TENNIS_WAIT_LOGIN\n") ||
-        bodyEquals(body, poll.length, "TENNIS_WAIT_STOCK\n")) {
+    if (isRecoveryReply(poll)) {
       detailSnapshot = {};
       detailState = tennis_detail::State::Loading;
       applySnapshot(poll);
@@ -924,6 +953,39 @@ static void applyDetail(const SnapshotPoll &poll) {
   }
   detailSnapshot = {};
   detailState = tennis_detail::State::Error;
+  redraw();
+}
+
+static void applyNearby(const SnapshotPoll &poll) {
+  Serial.printf("TENNIS_NEAR_HTTP %d\n", poll.status);
+  if (poll.error == nullptr && poll.status == HTTP_CODE_OK) {
+    if (isRecoveryReply(poll)) {
+      nearbySnapshot = {};
+      nearbyState = tennis_nearby::State::Loading;
+      applySnapshot(poll);
+      return;
+    }
+    tennis_nearby::Snapshot candidate = {};
+    if (tennis_nearby::parsePayload(poll.body, poll.length, &candidate) &&
+        strcmp(candidate.window.date, nearbyWindow.date) == 0 &&
+        candidate.window.startHour == nearbyWindow.startHour &&
+        candidate.window.endHour == nearbyWindow.endHour) {
+      const uint32_t hash = hashResponse(poll.body, poll.length);
+      const bool changed = nearbyState != tennis_nearby::State::Ready || qrPixels != nullptr ||
+          nearbyHash != hash || nearbyLength != poll.length;
+      clearQr(false);
+      nearbySnapshot = candidate;
+      nearbyState = tennis_nearby::State::Ready;
+      nearbyHash = hash;
+      nearbyLength = poll.length;
+      if (changed) {
+        redraw();
+      }
+      return;
+    }
+  }
+  nearbySnapshot = {};
+  nearbyState = tennis_nearby::State::Error;
   redraw();
 }
 
@@ -1064,7 +1126,9 @@ static void serviceNetwork() {
     } else
 #endif
     if (current) {
-      if (snapshotPoll.detailDate[0] != 0) {
+      if (snapshotPoll.nearby) {
+        applyNearby(snapshotPoll);
+      } else if (snapshotPoll.detailDate[0] != 0) {
         applyDetail(snapshotPoll);
       } else {
         applySnapshot(snapshotPoll);
@@ -1087,10 +1151,13 @@ static void serviceNetwork() {
       if (rangePage == RangePage::Detail) {
         detailSnapshot = {};
         detailState = tennis_detail::State::Error;
+      } else if (rangePage == RangePage::Nearby) {
+        nearbySnapshot = {};
+        nearbyState = tennis_nearby::State::Error;
       }
       clearQr(false);
       setUiState(UiState::ConnectingWiFi, true);
-      if (rangePage == RangePage::Detail) {
+      if (rangePage == RangePage::Detail || rangePage == RangePage::Nearby) {
         redraw();
       }
     }
@@ -1114,7 +1181,13 @@ static void serviceNetwork() {
   const uint32_t pollInterval = (qrPixels != nullptr || !hasCalendar) ?
       kRecoveryPollIntervalMs : kNormalPollIntervalMs;
   const bool sendingDetail = rangePage == RangePage::Detail;
-  const TimeRange range = sendingDetail ? TimeRange{detailWindow.startHour, detailWindow.endHour} : viewRange();
+  const bool sendingNearby = rangePage == RangePage::Nearby;
+  TimeRange range = viewRange();
+  if (sendingDetail) {
+    range = {detailWindow.startHour, detailWindow.endHour};
+  } else if (sendingNearby) {
+    range = {nearbyWindow.startHour, nearbyWindow.endHour};
+  }
   bool shouldPoll = range.valid() && (pendingImmediatePoll || now - lastPollAt >= pollInterval);
 #ifdef TENNIS_WITH_VOICE
   const bool sendingVoice = pendingVoiceUpload;
@@ -1126,7 +1199,7 @@ static void serviceNetwork() {
     if (!sendingVoice) {
       pendingImmediatePoll = false;
       lastPollAt = now;
-      if (!hasCalendar && !sendingDetail && qrPixels == nullptr) {
+      if (!hasCalendar && !sendingDetail && !sendingNearby && qrPixels == nullptr) {
         setUiState(UiState::ConnectingServer);
       }
     }
@@ -1137,8 +1210,11 @@ static void serviceNetwork() {
     snapshotPoll.timeoutMs = currentHttpTimeoutMs();
     snapshotPoll.networkGeneration = networkGeneration;
     snapshotPoll.range = range;
+    snapshotPoll.nearby = sendingNearby;
     if (sendingDetail) {
       memcpy(snapshotPoll.detailDate, detailWindow.date, sizeof(snapshotPoll.detailDate));
+    } else if (sendingNearby) {
+      memcpy(snapshotPoll.detailDate, nearbyWindow.date, sizeof(snapshotPoll.detailDate));
     } else {
       snapshotPoll.detailDate[0] = 0;
     }
@@ -1195,7 +1271,7 @@ static void printDetailStatus() {
   Serial.printf("TENNIS_DETAIL_STATUS %s %s %02u %02u CAP %s CARD %d SET %d COUNT %u\n",
                 status, detailWindow.date, detailWindow.startHour, detailWindow.endHour,
                 ready && detailSnapshot.capturedAt[0] != 0 ? detailSnapshot.capturedAt : "-",
-                detailIndex, detailSettingsSelected, ready ? detailSnapshot.count : 0);
+                detailIndex, detailCard == DetailCard::Settings, ready ? detailSnapshot.count : 0);
   if (ready) {
     for (int index = 0; index < detailSnapshot.count; ++index) {
       const auto &court = detailSnapshot.courts[index];
@@ -1210,6 +1286,30 @@ static void printDetailStatus() {
       }
       Serial.println();
     }
+  }
+}
+
+static void printNearbyStatus() {
+  if (rangePage != RangePage::Nearby) {
+    Serial.println("TENNIS_NEAR_STATUS CLOSED");
+    return;
+  }
+  const bool ready = nearbyState == tennis_nearby::State::Ready;
+  const char *status = ready ? "READY" : nearbyState == tennis_nearby::State::Error ? "ERROR" : "LOADING";
+  Serial.printf("TENNIS_NEAR_STATUS %s %s %02u %02u\n", status,
+                nearbyWindow.date, nearbyWindow.startHour, nearbyWindow.endHour);
+  if (!ready) {
+    return;
+  }
+  for (int index = 0; index < 2; ++index) {
+    const auto &venue = nearbySnapshot.venues[index];
+    char price[16] = "-";
+    if (venue.priceFen >= 0) {
+      snprintf(price, sizeof(price), "%ld", static_cast<long>(venue.priceFen));
+    }
+    Serial.printf("TENNIS_NEAR_VENUE %s,%s,%u,%c,%u,%s,%s\n", index == 0 ? "GREEN" : "SECOND",
+                  venue.name, venue.distanceMeters, venue.state, venue.count, price,
+                  venue.capturedAt[0] ? venue.capturedAt : "-");
   }
 }
 
@@ -1235,13 +1335,20 @@ static void tapKey() {
     draftRange.end = draftRange.end < 24 ? draftRange.end + 1 : draftRange.start + 1;
     rangeSaveError = false;
   } else if (rangePage == RangePage::Detail) {
-    if (detailSettingsSelected) {
-      detailSettingsSelected = false;
+    if (detailCard == DetailCard::Settings) {
+      detailCard = DetailCard::Court;
       detailIndex = 0;
+    } else if (detailCard == DetailCard::Nearby) {
+      detailCard = DetailCard::Settings;
     } else if (detailIndex + 1 < detailSnapshot.count) {
       ++detailIndex;
     } else {
-      detailSettingsSelected = true;
+      detailCard = DetailCard::Nearby;
+    }
+  } else if (rangePage == RangePage::Nearby) {
+    pendingImmediatePoll = true;
+    if (nearbyState != tennis_nearby::State::Ready) {
+      nearbyState = tennis_nearby::State::Loading;
     }
   } else if (hasCalendar) {
     const int nextOffset = tennis_calendar::nextFocus(calendarSnapshot, focusedOffset);
@@ -1253,6 +1360,15 @@ static void tapKey() {
     return;
   }
   redraw();
+}
+
+static void leaveDatedPage(const char *date, RangePage next) {
+  ++networkGeneration;
+  pendingImmediatePoll = true;
+  memcpy(previousRangeDate, date, sizeof(previousRangeDate));
+  clearCalendarData();
+  uiState = WiFi.status() == WL_CONNECTED ? UiState::ConnectingServer : UiState::ConnectingWiFi;
+  rangePage = next;
 }
 
 static void holdKey() {
@@ -1285,7 +1401,7 @@ static void holdKey() {
       detailSnapshot = {};
       detailState = tennis_detail::State::Loading;
       detailIndex = 0;
-      detailSettingsSelected = false;
+      detailCard = DetailCard::Court;
       rangePage = RangePage::Detail;
       ++networkGeneration;
       pendingImmediatePoll = true;
@@ -1294,16 +1410,23 @@ static void holdKey() {
       rangePage = RangePage::Start;
     }
   } else if (rangePage == RangePage::Detail) {
-    ++networkGeneration;
-    pendingImmediatePoll = true;
-    // Refresh the calendar before showing its icons again after time spent in details.
-    memcpy(previousRangeDate, detailWindow.date, sizeof(previousRangeDate));
-    clearCalendarData();
-    uiState = WiFi.status() == WL_CONNECTED ? UiState::ConnectingServer : UiState::ConnectingWiFi;
-    rangePage = detailSettingsSelected ? RangePage::Start : RangePage::Calendar;
-    if (detailSettingsSelected) {
+    if (detailCard == DetailCard::Nearby) {
+      memcpy(nearbyWindow.date, detailWindow.date, sizeof(nearbyWindow.date));
+      nearbyWindow.startHour = detailWindow.startHour;
+      nearbyWindow.endHour = detailWindow.endHour;
+      nearbySnapshot = {};
+      nearbyState = tennis_nearby::State::Loading;
+      rangePage = RangePage::Nearby;
+      ++networkGeneration;
+      pendingImmediatePoll = true;
+    } else if (detailCard == DetailCard::Settings) {
       draftRange = monitoredRange;
+      leaveDatedPage(detailWindow.date, RangePage::Start);
+    } else {
+      leaveDatedPage(detailWindow.date, RangePage::Calendar);
     }
+  } else if (rangePage == RangePage::Nearby) {
+    leaveDatedPage(nearbyWindow.date, RangePage::Calendar);
   } else if (rangePage == RangePage::Start) {
     rangePage = RangePage::End;
   } else {
@@ -1420,6 +1543,10 @@ static void handleLine() {
   }
   if (strcmp(line, "TENNIS_DETAIL_STATUS") == 0) {
     printDetailStatus();
+    return;
+  }
+  if (strcmp(line, "TENNIS_NEAR_STATUS") == 0) {
+    printNearbyStatus();
     return;
   }
   constexpr char kConfigPrefix[] = "TENNIS_CONFIG ";
