@@ -15,11 +15,14 @@ from serve_snapshot import DisplayRecovery, SnapshotHandler, SnapshotServer
 NOW = datetime(2026, 12, 6, 20, 5, 6, tzinfo=timezone.utc)
 DAY = "2026-12-07"
 QUERY = f"5,{DAY},18,20"
+THREE_VENUES_QUERY = f"6,{DAY},18,20"
 STAMP = "2026-12-07 04:05:06"
 GREEN = "green-tennis-center"
 SECOND = "second-verified-court"
+THIRD = "third-verified-court"
 GREEN_NAME = "绿茵网球中心"
 SECOND_NAME = "第二网球中心"
+THIRD_NAME = "第三网球中心"
 
 
 def slot(hour, status="available", *, court="court-1", price=None, stable=True, offset=0):
@@ -32,9 +35,13 @@ def observation(slots, *, captured=NOW, coverage="partial"):
     return {"coverage": coverage, "captured_at": captured.isoformat(), "slots": slots}
 
 
-def wire(green, second, *, day=DAY, start=18, end=20):
-    return (f"TENNIS_NEAR1\n{day},{start:02d},{end:02d}\n"
-            f"GREEN,{GREEN_NAME},1112,{green}\nSECOND,{SECOND_NAME},2224,{second}\n").encode("utf-8")
+def wire(green, second, *, day=DAY, start=18, end=20, third=None):
+    version = 1 if third is None else 2
+    body = (f"TENNIS_NEAR{version}\n{day},{start:02d},{end:02d}\n"
+            f"GREEN,{GREEN_NAME},1112,{green}\nSECOND,{SECOND_NAME},2224,{second}\n")
+    if third is not None:
+        body += f"THIRD,{THIRD_NAME},3336,{third}\n"
+    return body.encode("utf-8")
 
 
 class Reader:
@@ -64,16 +71,23 @@ class NearbySnapshotTest(unittest.TestCase):
     def write_registry(self):
         self.registry.write_text(json.dumps(self.enrollment), encoding="utf-8")
 
+    def enroll_third(self):
+        self.enrollment["venues"].insert(0, {
+            "code": "THIRD", "id": THIRD, "name": THIRD_NAME, "longitude": 0, "latitude": 0.03,
+        })
+        self.write_registry()
+
     def publish(self, venue_id, days, *, inventory=None, source="live"):
         venue = {"id": venue_id, "days": days}
         if inventory is not None:
             venue["inventory_court_ids"] = inventory
-        name = "calendar-grids.json" if venue_id == GREEN else "nearby-second-grids.json"
+        name = {GREEN: "calendar-grids.json", SECOND: "nearby-second-grids.json",
+                THIRD: "nearby-third-grids.json"}[venue_id]
         self.path.with_name(name).write_text(json.dumps({"source": source, "venues": [venue]}), encoding="utf-8")
 
     def nearby(self, selector=QUERY, *, now=NOW, not_before=None):
         return load_nearby_wire(self.path, parse_nearby_header(selector), now=now,
-                                not_before=not_before, registry_path=self.registry)
+                                not_before=not_before, registry_path=self.registry, version=int(selector[0]))
 
     def test_two_venues_share_selected_date_and_hours_but_keep_own_capture_time(self):
         self.publish(GREEN, {DAY: observation([
@@ -88,6 +102,43 @@ class NearbySnapshotTest(unittest.TestCase):
         expected = wire(f"F,2,22000,{STAMP}", "H,0,-,2026-12-07 04:05:05")
         self.assertEqual((expected, True), self.nearby())
         self.assertLessEqual(len(expected), MAX_RESPONSE_BYTES)
+
+    def test_three_venues_keep_matching_date_hours_and_separate_capture_times(self):
+        self.enroll_third()
+        self.publish(GREEN, {DAY: observation([slot(18, price=10000), slot(19, price=12000)])})
+        self.publish(SECOND, {DAY: observation([slot(18, price=8000)], captured=NOW - timedelta(seconds=1))})
+        self.publish(THIRD, {
+            DAY: observation([slot(18, price=15000), slot(19, price=17000), slot(20, price=1)],
+                             captured=NOW - timedelta(seconds=2)),
+            "2026-12-08": observation([slot(18, price=1), slot(19, price=1)]),
+        })
+        green, second = f"F,1,22000,{STAMP}", "H,0,-,2026-12-07 04:05:05"
+        expected = wire(green, second, third="F,1,32000,2026-12-07 04:05:04")
+        self.assertEqual((expected, True), self.nearby(THREE_VENUES_QUERY))
+        self.assertEqual((wire(green, second), True), self.nearby(QUERY))
+        self.assertLessEqual(len(expected), MAX_RESPONSE_BYTES)
+
+        # Wrong hours, a stale observation, or no third cache must not reuse the last result.
+        for slots, captured in (([slot(17), slot(20)], NOW),
+                                ([slot(18), slot(19)], NOW - timedelta(minutes=36))):
+            with self.subTest(slots=slots, captured=captured):
+                self.publish(THIRD, {DAY: observation(slots, captured=captured)})
+                self.assertEqual((wire(green, second, third="U,0,-,-"), True),
+                                 self.nearby(THREE_VENUES_QUERY))
+        self.path.with_name("nearby-third-grids.json").unlink()
+        self.assertEqual((wire(green, second, third="U,0,-,-"), True), self.nearby(THREE_VENUES_QUERY))
+
+    def test_legacy_registry_works_for_two_rows_and_third_requires_verified_enrollment(self):
+        empty = wire("U,0,-,-", "U,0,-,-")
+        self.assertEqual((empty, False), self.nearby())
+        with self.assertRaisesRegex(CalendarUnavailable, "missing required venues"):
+            self.nearby(THREE_VENUES_QUERY)
+        self.enroll_third()
+        self.enrollment["venues"][0]["longitude"] = 1
+        self.write_registry()
+        self.assertEqual((empty, False), self.nearby())
+        with self.assertRaisesRegex(CalendarUnavailable, "outside"):
+            self.nearby(THREE_VENUES_QUERY)
 
     def test_whole_window_price_requires_all_full_court_prices_without_conflicts(self):
         for extra in ([slot(18, court="court-2", price=0), slot(19, court="court-2")],
@@ -232,8 +283,16 @@ class NearbySnapshotTest(unittest.TestCase):
                 self.assertEqual((200, QUERY, wire("U,0,-,-", "U,0,-,-")), get(QUERY))
                 self.assertEqual(400, get(QUERY, duplicate=True)[0])
                 for selector in ("5", "5,2026-02-30,18,20", "5,2026-12-07,8,20", "5,2026-12-07,18,25",
-                                 "5,2026-12-07,20,18", "5,2026-12-07,18,20,extra"):
+                                 "5,2026-12-07,20,18", "5,2026-12-07,18,20,extra", "6", "6,2026-02-30,18,20",
+                                 "6,2026-12-07,8,20", "6,2026-12-07,18,25", "6,2026-12-07,18,20,extra"):
                     self.assertEqual(400, get(selector)[0], selector)
+                self.assertEqual(401, get(THREE_VENUES_QUERY, authorized=False)[0])
+                self.assertEqual(400, get(THREE_VENUES_QUERY, duplicate=True)[0])
+                self.assertEqual(503, get(THREE_VENUES_QUERY)[0])
+                self.enroll_third()
+                self.assertEqual((200, THREE_VENUES_QUERY, wire("U,0,-,-", "U,0,-,-", third="U,0,-,-")),
+                                 get(THREE_VENUES_QUERY))
+                self.assertEqual((200, QUERY, wire("U,0,-,-", "U,0,-,-")), get(QUERY))
                 for selector, prefix in (("1", b"TENNIS_CAL1"), ("2,18,20", b"TENNIS_CAL2"),
                                          (f"3,{DAY},18,20", b"TENNIS_DETAIL1"),
                                          (f"4,{DAY},18,20", b"TENNIS_DAY1")):

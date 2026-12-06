@@ -1,4 +1,4 @@
-"""Encode the two enrolled nearby venue results from verified dated grids."""
+"""Encode nearby venue results from verified dated grids."""
 
 from datetime import datetime
 import json
@@ -27,12 +27,13 @@ from collect_green import VENUE_ID
 
 REGISTRY_PATH = Path(__file__).with_name("nearby_jinqiao.json")
 MAX_REGISTRY_BYTES = 16 * 1024
-VENUE_CODES = ("GREEN", "SECOND")
+VENUE_CODES = ("GREEN", "SECOND", "THIRD")
+NEARBY_PROTOCOLS = {5: ("TENNIS_NEAR1", VENUE_CODES[:2]), 6: ("TENNIS_NEAR2", VENUE_CODES)}
 RADIUS_KM = 10
 
 
 def parse_nearby_header(value):
-    match = re.fullmatch(r"5,([0-9]{4}-[0-9]{2}-[0-9]{2}),([0-9]{2}),([0-9]{2})", value)
+    match = re.fullmatch(r"[56],([0-9]{4}-[0-9]{2}-[0-9]{2}),([0-9]{2}),([0-9]{2})", value)
     if match is None:
         return None
     day, start, end = match.groups()
@@ -63,7 +64,7 @@ def _distance_km(center, venue):
     return 6371.0088 * 2 * asin(sqrt(min(1, square)))
 
 
-def _load_registry(path):
+def _load_registry(path, codes):
     try:
         registry = json.loads(read_bounded(path, MAX_REGISTRY_BYTES))
     except (OSError, ValueError, RecursionError) as error:
@@ -72,15 +73,20 @@ def _load_registry(path):
         raise CalendarUnavailable("nearby registry requires a 10 km radius")
     center = _coordinates(registry.get("center"))
     entries = registry.get("venues")
-    if not isinstance(entries, list) or len(entries) != len(VENUE_CODES):
-        raise CalendarUnavailable("nearby registry requires two venues")
+    if not isinstance(entries, list) or not len(codes) <= len(entries) <= len(VENUE_CODES):
+        raise CalendarUnavailable("nearby registry is missing required venues")
     enrolled = {}
+    seen_codes = set()
     ids = set()
     for entry in entries:
-        position = _coordinates(entry)
-        code, venue_id, name = entry.get("code"), entry.get("id"), entry.get("name")
-        if code not in VENUE_CODES or code in enrolled:
+        code = entry.get("code") if isinstance(entry, dict) else None
+        if code not in VENUE_CODES or code in seen_codes:
             raise CalendarUnavailable("invalid nearby venue code")
+        seen_codes.add(code)
+        if code not in codes:
+            continue
+        position = _coordinates(entry)
+        venue_id, name = entry.get("id"), entry.get("name")
         if (not isinstance(venue_id, str) or not venue_id.strip() or venue_id in ids
                 or (code == "GREEN" and venue_id != VENUE_ID)):
             raise CalendarUnavailable("invalid nearby venue id")
@@ -92,6 +98,8 @@ def _load_registry(path):
             raise CalendarUnavailable("enrolled venue is outside the nearby radius")
         enrolled[code] = venue_id, name, round(distance * 1000)
         ids.add(venue_id)
+    if len(enrolled) != len(codes):
+        raise CalendarUnavailable("nearby registry is missing required venues")
     return enrolled
 
 
@@ -151,22 +159,27 @@ def _summarize(observation, venue, start, end):
     return "U", 0, None
 
 
-def load_nearby_wire(calendar_path, query, *, now, not_before=None, registry_path=None):
-    """Return both results and whether a fresh grid can release login recovery."""
+def load_nearby_wire(calendar_path, query, *, now, not_before=None, registry_path=None, version=5):
+    """Return results and whether a fresh grid can release login recovery."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    registry = _load_registry(REGISTRY_PATH if registry_path is None else registry_path)
+    protocol, codes = NEARBY_PROTOCOLS[version]
+    registry = _load_registry(REGISTRY_PATH if registry_path is None else registry_path, codes)
     day, start, end = query
     today = now.astimezone(SHANGHAI).date()
     horizon = rolling_days(today)
     session_start = datetime(day.year, day.month, day.day, start, tzinfo=SHANGHAI)
     selected = day.isoformat() if now < session_start else None
-    paths = (grid_snapshot_path(calendar_path), Path(calendar_path).with_name("nearby-second-grids.json"))
-    body = [f"TENNIS_NEAR1\n{day.isoformat()},{start:02d},{end:02d}\n"]
+    paths = {
+        "GREEN": grid_snapshot_path(calendar_path),
+        "SECOND": Path(calendar_path).with_name("nearby-second-grids.json"),
+        "THIRD": Path(calendar_path).with_name("nearby-third-grids.json"),
+    }
+    body = [f"{protocol}\n{day.isoformat()},{start:02d},{end:02d}\n"]
     fresh_grid = False
-    for code, path in zip(VENUE_CODES, paths):
+    for code in codes:
         venue_id, name, distance_m = registry[code]
-        venue = _cached_venue(path, venue_id)
+        venue = _cached_venue(paths[code], venue_id)
         state, count, price, timestamp = "U", 0, None, "-"
         for candidate in horizon:
             if fresh_grid and candidate != selected:

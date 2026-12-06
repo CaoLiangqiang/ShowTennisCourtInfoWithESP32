@@ -1,9 +1,13 @@
 #!/bin/sh
-# Refresh the second venue over the same two-Sunday horizon as the calendar.
+# Refresh a nearby venue over the same two-Sunday horizon as the calendar.
 set -eu
 
 monitor_root=${TENNIS_MONITOR_PROJECT:-"$HOME/tennis"}
-capture_script=${TENNIS_DISPLAY_NEARBY_CAPTURE:-}
+case "${1:-second}" in
+    second) capture_script=${TENNIS_DISPLAY_NEARBY_CAPTURE:-} ;;
+    third) capture_script=${TENNIS_DISPLAY_NEARBY_THIRD_CAPTURE:-} ;;
+    *) printf '%s\n' 'tennis-display-nearby: expected second or third' >&2; exit 2 ;;
+esac
 
 case "$capture_script" in
     /*) ;;

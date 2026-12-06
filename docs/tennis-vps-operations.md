@@ -508,19 +508,19 @@ PY
 
 ## 9. 金桥站附近场馆
 
-首版以浦东新区 9 号线金桥站的高德位置 `31.260850, 121.611336` 为中心，使用与场馆目录同坐标系的直线距离筛选 10 公里范围。屏幕覆盖已接入的两家场馆。 [金桥站位置](https://www.amap.com/place/BV10960993)
+附近页以浦东新区 9 号线金桥站的高德位置 `31.260850, 121.611336` 为中心，使用与场馆目录同坐标系的直线距离筛选 10 公里范围。三场馆版显示绿茵、禹洲和碧云。碧云网球中心位于川桥路 180 号，距金桥站约 2.18 公里。 [金桥站](https://www.amap.com/place/BV10960993) · [碧云网球中心](https://tennismap.cn/courts/858)
 
 ### 板端使用
 
 1. 在日历短按 `KEY` 选日期，并确认顶部的查询时段。
 2. 长按 `KEY` 进入场地详情，短按到 `NEAR`，再长按打开。
-3. 同一屏对照两家场馆的距离、可订结果、已核实的合计起价和采集时间。两家使用页头所示的同一日期和时段，`CAP` 分别对应各家的观察。短按刷新这一页，长按回到日历。
+3. 同一屏对照三家场馆的距离、可订结果、已核实的合计起价和采集时间。三家使用页头所示的同一日期和时段，`CAP` 分别对应各家的观察。短按刷新这一页，长按回到日历。
 
 已确认同一片场覆盖整个时段时显示可订片数。只确认至少一小时时显示 `1H OPEN`。只有完整核实无可订时才显示 `NO OPEN`。所选时段的证据不足时显示 `UNKNOWN` 和 `CAP --`。`FROM` 表示已核实的最低合计价，按同一片场在该时段的逐小时价格求和。
 
 ### VPS 采集配置
 
-设备通过同一个认证 HTTPS 地址请求 `X-Tennis-Calendar: 5,YYYY-MM-DD,HH,HH`，响应为 `TENNIS_NEAR1`。部署时同时携带 `nearby_snapshot.py` 和同目录的 `nearby_jinqiao.json`。绿茵继续写入日历网格缓存，第二家使用私有运行目录的 `nearby-second-grids.json`。板端串口命令 `TENNIS_NEAR_STATUS` 可核对全部字段。
+三场馆固件通过认证 HTTPS 请求 `X-Tennis-Calendar: 6,YYYY-MM-DD,HH,HH`，响应为 `TENNIS_NEAR2`。现有双场馆固件继续使用 `5` 和 `TENNIS_NEAR1`。先在 VPS 一起更新 `serve_snapshot.py`、`nearby_snapshot.py` 和同目录的 `nearby_jinqiao.json`，再烧录三场馆固件。绿茵继续写入日历网格缓存，禹洲和碧云分别写入私有运行目录的 `nearby-second-grids.json` 和 `nearby-third-grids.json`。板端串口命令 `TENNIS_NEAR_STATUS` 可核对全部字段。
 
 先确认 `tennis-monitor.service`、绿茵采集和认证 HTTPS 接口在同一 VPS 运行。禹洲采集入口 `diagnose_scroll_morning.py` 与时段缓存模块 `collect.py` 位于 [本仓库的禹洲采集目录](../deploy/tennis-display/yuzhou/)。两者依赖 VPS 上的私有 `~/tennis` 源码和虚拟环境，复用 `~/.config/tennis/green-session.json`、其 `screen_config` 指向的窗口配置、现有微信窗口和中英文 OCR 环境。`probe-window.json` 每次运行时生成。
 
@@ -555,6 +555,26 @@ systemctl --user show tennis-display-nearby-collect.service -p LoadState
 
 绿茵空闲时，可用 `systemctl --user start tennis-display-nearby-collect.service` 单独验证第二家。该单元使用现有 Tennis 虚拟环境，把北京时间当天至第二个周日的日期通过重复的 `--date` 参数交给私有脚本。采集器在同一个受控微信会话下逐日期核对预约网格，每核实一天便单独更新当天的缓存及采集时间。场馆尚未开放的日期、无法核对的小时及超过 35 分钟的缓存显示未知。用开发板打开同日期、同时段的 `NEAR`，核对 `TENNIS_NEAR_STATUS` 和当前 VPS 响应。部署凭据及采集私有配置都在 Git 忽略的本地或 VPS 目录保管。
 
+### 碧云采集调度
+
+碧云采集入口和缓存模块复用现有 Tennis 虚拟环境及运行配置。安装后，在 `display.env` 中把 `TENNIS_DISPLAY_NEARBY_THIRD_CAPTURE` 设为入口 `capture_biyun.py` 的绝对路径。 [碧云适配器](../deploy/tennis-display/biyun/)
+
+```sh
+units="$HOME/.config/systemd/user"
+trigger="$units/tennis-display-nearby-collect.service.d"
+capture="$HOME/.config/tennis/nearby-third"
+install -d -m 0700 "$capture"
+install -m 0600 deploy/tennis-display/biyun/capture_biyun.py deploy/tennis-display/biyun/collect.py "$capture/"
+mkdir -p "$trigger"
+install -m 0644 deploy/tennis-display/tennis-display-nearby-third-collect.service "$units/"
+install -m 0644 deploy/tennis-display/tennis-display-nearby-collect.service.d/third-after-nearby.conf "$trigger/"
+systemctl --user daemon-reload
+systemctl --user show tennis-display-nearby-collect.service -p OnSuccess -p OnFailure
+systemctl --user show tennis-display-nearby-third-collect.service -p LoadState -p Result
+```
+
+碧云跟在禹洲批次结束后运行，禹洲成功或失败退出都会触发碧云单元。三家使用同一把微信窗口会话锁。手动验收前确认绿茵和禹洲都空闲，再启动 `tennis-display-nearby-third-collect.service`。碧云仅发布已经核对到日期、场号和小时边界的记录。
+
 ### 2026-12-06 附近页实机对照
 
 开发板从日历选中 `12/07 07:00–08:00`，进入详情后切到 `NEAR`，两家结果同屏显示。串口与认证 HTTPS 响应逐项一致。
@@ -579,3 +599,17 @@ systemctl --user show tennis-display-nearby-collect.service -p LoadState
 第一组从日历短按选日期后进入 `NEAR`。第二组用 BOOT 语音临时切换日期和时段，确认后再进入 `NEAR`。第三组维持第二组的时段，用 KEY 改到下一日，验证两家的可订数和 `CAP` 都按新日期读取。
 
 同轮 VPS 批次实际写入禹洲 `12/07–12/12` 的独立记录。`12/06` 的场号未通过核验，`12/13` 的日期卡在有限次横向滚动后仍未能核验，这两天的禹洲结果为 `UNKNOWN / CAP --`。
+
+### 三场馆实机对照
+
+2026-12-06 烧录三场馆固件并校验。开发板通过 Wi-Fi 直接访问 VPS。`12/07 07:00–08:00` 时，碧云缺少该小时的证据，显示 `UNKNOWN / CAP --`。临时切到 `12/07 18:00–19:00` 后，用户确认三家同屏。以下结果与认证 HTTPS 和板端串口的三条状态逐项一致。
+
+| 场馆 | 可订片数 | 已核实起价 | `CAP`（北京时间） |
+| --- | ---: | ---: | --- |
+| 绿茵网球中心 | 3 | 120 元 | 12/06 21:15:18 |
+| 禹洲国际网球场 | 1 | 150 元 | 12/06 21:19:53 |
+| 碧云网球中心 | 3 | 150 元 | 12/06 21:31:06 |
+
+碧云的三片场地为室外 01、02、03，来自已核对川桥路 180 号、预约日期和该小时边界的韵动吧网格。
+
+北京时间 `12/06 21:34:10` 手动启动正式单元 `tennis-display-nearby-third-collect.service`。该批次写入了新快照，碧云在同一时段仍为 `3 OPEN`，`CAP` 更新为 `12/06 21:36:04`。开发板停在附近页时自动读到新时间，三条串口状态再次与 VPS 响应一致。

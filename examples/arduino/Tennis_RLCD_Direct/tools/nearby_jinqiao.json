@@ -15,6 +15,13 @@
       "name": "禹洲国际网球场",
       "longitude": 121.613318,
       "latitude": 31.255251
+    },
+    {
+      "code": "THIRD",
+      "id": "biyun-tennis-center",
+      "name": "碧云网球中心",
+      "longitude": 121.601751,
+      "latitude": 31.243009
     }
   ]
 }

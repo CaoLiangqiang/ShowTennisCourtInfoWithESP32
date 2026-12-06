@@ -784,13 +784,22 @@ static void fetchSnapshot(SnapshotPoll &poll) {
   {
     char calendarHeader[20];
     if (poll.detailDate[0] != 0) {
-      snprintf(calendarHeader, sizeof(calendarHeader), "%c,%s,%02u,%02u", poll.nearby ? '5' : '4', poll.detailDate,
+      snprintf(calendarHeader, sizeof(calendarHeader), "%c,%s,%02u,%02u", poll.nearby ? '6' : '4', poll.detailDate,
                poll.range.start, poll.range.end);
     } else {
       snprintf(calendarHeader, sizeof(calendarHeader), "2,%02u,%02u", poll.range.start, poll.range.end);
     }
     http.addHeader("X-Tennis-Calendar", calendarHeader);
+    if (poll.nearby) {
+      const char *responseHeaders[] = {"X-Tennis-Calendar"};
+      http.collectHeaders(responseHeaders, 1);
+    }
     poll.status = http.GET();
+    if (poll.nearby && poll.status == HTTP_CODE_OK && http.header("X-Tennis-Calendar") != calendarHeader) {
+      poll.error = "HTTP_NEAR_SELECTOR";
+      http.end();
+      return;
+    }
   }
   if (poll.status <= 0) {
     poll.error = "HTTPS_REQUEST";
@@ -1301,13 +1310,13 @@ static void printNearbyStatus() {
   if (!ready) {
     return;
   }
-  for (int index = 0; index < 2; ++index) {
+  for (size_t index = 0; index < tennis_nearby::kVenueCount; ++index) {
     const auto &venue = nearbySnapshot.venues[index];
     char price[16] = "-";
     if (venue.priceFen >= 0) {
       snprintf(price, sizeof(price), "%ld", static_cast<long>(venue.priceFen));
     }
-    Serial.printf("TENNIS_NEAR_VENUE %s,%s,%u,%c,%u,%s,%s\n", index == 0 ? "GREEN" : "SECOND",
+    Serial.printf("TENNIS_NEAR_VENUE %s,%s,%u,%c,%u,%s,%s\n", tennis_nearby::kVenueCodes[index],
                   venue.name, venue.distanceMeters, venue.state, venue.count, price,
                   venue.capturedAt[0] ? venue.capturedAt : "-");
   }

@@ -16,7 +16,12 @@ constexpr size_t kMaxPayloadBytes = 899;
 constexpr int kScreenWidth = 400;
 constexpr int kCardX = 14;
 constexpr int kCardWidth = 372;
-constexpr int kCardHeight = 86;
+constexpr int kFirstCardY = 64;
+constexpr int kCardHeight = 64;
+constexpr int kCardGap = 4;
+constexpr int kFooterY = 270;
+static_assert(kFirstCardY + kVenueCount * kCardHeight + (kVenueCount - 1) * kCardGap <= kFooterY,
+              "All nearby cards must fit above the footer");
 
 struct Field {
   const char *text;
@@ -159,9 +164,13 @@ static bool readVenue(const Field &row, const char *expectedCode, Venue *venue) 
     }
     venue->priceFen = static_cast<int32_t>(fen);
   }
-  if (capture.length == 19 && validTimestamp(capture.text)) {
+  if (mark == 'U') {
+    if (!equals(capture, "-")) {
+      return false;
+    }
+  } else if (capture.length == 19 && validTimestamp(capture.text)) {
     memcpy(venue->capturedAt, capture.text, capture.length);
-  } else if (mark != 'U' || !equals(capture, "-")) {
+  } else {
     return false;
   }
   memcpy(venue->name, name.text, name.length);
@@ -198,21 +207,30 @@ static void fill(lv_obj_t *page, int x, int y, int width, int height, bool black
 static void drawVenue(lv_obj_t *page, const Venue &venue, int y) {
   constexpr int kLeft = kCardX + 10;
   constexpr int kRight = kCardX + kCardWidth - 11;
+  constexpr int kCaptureWidth = 128;
+  constexpr int kCaptureX = kRight - kCaptureWidth;
+  constexpr int kPriceX = kLeft + 111;
+  constexpr int kPriceWidth = kCaptureX - kPriceX - 3;
   fill(page, kCardX, y, kCardWidth, kCardHeight, true);
   fill(page, kCardX + 2, y + 2, kCardWidth - 4, kCardHeight - 4, false);
-  addText(page, venue.name, kLeft, y + 4, kRight - kLeft, &rlcd_chinese_20,
+  addText(page, venue.name, kLeft, y + 4, 279, &rlcd_chinese_20,
           LV_TEXT_ALIGN_LEFT, false, true);
+
+  const unsigned tenthsKm = (venue.distanceMeters + 50) / 100;
+  char distance[12];
+  snprintf(distance, sizeof(distance), "%u.%u KM", tenthsKm / 10, tenthsKm % 10);
+  addText(page, distance, kRight - 70, y + 10, 70, &lv_font_montserrat_12, LV_TEXT_ALIGN_RIGHT, false, true);
 
   char state[16];
   const bool full = venue.state == 'F';
   if (full) {
     snprintf(state, sizeof(state), "%u OPEN", static_cast<unsigned>(venue.count));
-    fill(page, kLeft, y + 33, 108, 23, true);
+    fill(page, kLeft, y + 34, 104, 23, true);
   } else {
     snprintf(state, sizeof(state), "%s", venue.state == 'H' ? "1H OPEN" :
                                         venue.state == 'N' ? "NO OPEN" : "UNKNOWN");
   }
-  addText(page, state, kLeft + 6, y + 35, 100, &lv_font_montserrat_16, LV_TEXT_ALIGN_LEFT, full, true);
+  addText(page, state, kLeft + 5, y + 36, 99, &lv_font_montserrat_16, LV_TEXT_ALIGN_LEFT, full, true);
 
   if (venue.priceFen >= 0) {
     char price[28];
@@ -223,21 +241,20 @@ static void drawVenue(lv_obj_t *page, const Venue &venue, int y) {
     } else {
       snprintf(price, sizeof(price), "FROM CNY %ld.%02ld", yuan, fen);
     }
-    addText(page, price, kLeft + 119, y + 36, kRight - kLeft - 119, &lv_font_montserrat_14,
-            LV_TEXT_ALIGN_RIGHT, false, true);
+    const char *priceLabel = price;
+    if (lv_text_get_width(price, strlen(price), &lv_font_montserrat_12, 0) > kPriceWidth) {
+      priceLabel += sizeof("FROM ") - 1;
+    }
+    addText(page, priceLabel, kPriceX, y + 39, kPriceWidth, &lv_font_montserrat_12,
+            LV_TEXT_ALIGN_LEFT, false, true);
   }
-
-  const unsigned tenthsKm = (venue.distanceMeters + 50) / 100;
-  char distance[12];
-  snprintf(distance, sizeof(distance), "%u.%u KM", tenthsKm / 10, tenthsKm % 10);
-  addText(page, distance, kLeft + 1, y + 64, 92, &lv_font_montserrat_12, LV_TEXT_ALIGN_LEFT, false, true);
 
   char captured[24] = "CAP --";
   if (venue.capturedAt[0] != '\0') {
     snprintf(captured, sizeof(captured), "CAP %.2s/%.2s %.8s",
              venue.capturedAt + 5, venue.capturedAt + 8, venue.capturedAt + 11);
   }
-  addText(page, captured, kLeft + 94, y + 64, kRight - kLeft - 94, &lv_font_montserrat_12,
+  addText(page, captured, kCaptureX, y + 39, kCaptureWidth, &lv_font_montserrat_12,
           LV_TEXT_ALIGN_RIGHT, false, true);
 }
 
@@ -251,7 +268,7 @@ bool parsePayload(const uint8_t *body, size_t length, Snapshot *snapshot) {
   const char *cursor = reinterpret_cast<const char *>(body);
   const char *end = cursor + length;
   Field line;
-  if (!nextField(&cursor, end, '\n', &line) || !equals(line, "TENNIS_NEAR1")) {
+  if (!nextField(&cursor, end, '\n', &line) || !equals(line, "TENNIS_NEAR2")) {
     return false;
   }
 
@@ -263,9 +280,12 @@ bool parsePayload(const uint8_t *body, size_t length, Snapshot *snapshot) {
       window.startHour >= window.endHour || window.endHour > 24) {
     return false;
   }
-  if (!nextField(&cursor, end, '\n', &line) || !readVenue(line, "GREEN", &candidate.venues[0]) ||
-      !nextField(&cursor, end, '\n', &line) || !readVenue(line, "SECOND", &candidate.venues[1]) ||
-      cursor != end) {
+  for (size_t index = 0; index < kVenueCount; ++index) {
+    if (!nextField(&cursor, end, '\n', &line) || !readVenue(line, kVenueCodes[index], &candidate.venues[index])) {
+      return false;
+    }
+  }
+  if (cursor != end) {
     return false;
   }
   *snapshot = candidate;
@@ -282,21 +302,23 @@ void draw(lv_obj_t *page, const Window &window, const Snapshot &snapshot, State 
   addText(page, "金桥", 14, 4, 180, &rlcd_chinese_20, LV_TEXT_ALIGN_LEFT, true, true);
   addText(page, "10 KM", 224, 9, 161, &lv_font_montserrat_16, LV_TEXT_ALIGN_RIGHT, true, true);
 
-  addText(page, window.date, 14, 48, 165, &lv_font_montserrat_16, LV_TEXT_ALIGN_LEFT, false, true);
+  addText(page, window.date, 14, 40, 165, &lv_font_montserrat_16, LV_TEXT_ALIGN_LEFT, false, true);
   char hours[16];
   snprintf(hours, sizeof(hours), "%02u:00-%02u:00", static_cast<unsigned>(window.startHour),
            static_cast<unsigned>(window.endHour));
-  addText(page, hours, 203, 48, 182, &lv_font_montserrat_16, LV_TEXT_ALIGN_RIGHT, false, true);
+  addText(page, hours, 203, 40, 182, &lv_font_montserrat_16, LV_TEXT_ALIGN_RIGHT, false, true);
 
   if (state == State::Ready) {
-    drawVenue(page, snapshot.venues[0], 78);
-    drawVenue(page, snapshot.venues[1], 170);
+    for (size_t index = 0; index < kVenueCount; ++index) {
+      const int y = kFirstCardY + static_cast<int>(index) * (kCardHeight + kCardGap);
+      drawVenue(page, snapshot.venues[index], y);
+    }
   } else {
     addText(page, state == State::Loading ? "LOADING" : "UNAVAILABLE", 14, 150, 372,
             &lv_font_montserrat_16, LV_TEXT_ALIGN_CENTER, false, true);
   }
 
-  fill(page, 0, 270, kScreenWidth, 30, true);
+  fill(page, 0, kFooterY, kScreenWidth, 30, true);
   fill(page, 199, 277, 2, 16, false);
   addText(page, "TAP REFRESH", 14, 277, 173, &lv_font_montserrat_14, LV_TEXT_ALIGN_CENTER, true, true);
   addText(page, "HOLD BACK", 212, 277, 173, &lv_font_montserrat_14, LV_TEXT_ALIGN_CENTER, true, true);

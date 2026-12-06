@@ -227,7 +227,7 @@ class DisplayRecovery:
             return b"TENNIS_WAIT_STOCK\n", TEXT
         return body, TEXT
 
-    def nearby_response(self, calendar_path, query, *, registry_path=None):
+    def nearby_response(self, calendar_path, query, *, registry_path=None, version=5):
         immediate, current_time, now = self._state_response()
         if immediate is not None:
             return immediate
@@ -235,6 +235,7 @@ class DisplayRecovery:
 
         body, fresh_grid = load_nearby_wire(
             calendar_path, query, now=current_time, not_before=self.calendar_not_before, registry_path=registry_path,
+            version=version,
         )
         if self.calendar_not_before is not None and not fresh_grid:
             self._schedule_collection_if_needed(now, self.calendar_not_before)
@@ -326,6 +327,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         window = None
         detail = None
         nearby = None
+        nearby_version = 5
         timetable = False
         if calendar_values and calendar_values != ["1"]:
             from calendar_snapshot import parse_window_header
@@ -333,10 +335,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
 
             if len(calendar_values) == 1:
                 selector = calendar_values[0]
-                if selector.startswith("5,"):
+                if selector.startswith(("5,", "6,")):
                     from nearby_snapshot import parse_nearby_header
 
                     nearby = parse_nearby_header(selector)
+                    nearby_version = int(selector[0])
                 else:
                     window = parse_window_header(selector)
                     if window is None:
@@ -358,6 +361,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                     try:
                         body, content_type = self.server.recovery.nearby_response(
                             self.server.calendar_path, nearby, registry_path=self.server.nearby_registry_path,
+                            version=nearby_version,
                         )
                     except CalendarUnavailable:
                         status, body, content_type = 503, b"Nearby unavailable\n", TEXT

@@ -7,6 +7,9 @@
 
 namespace tennis_nearby {
 
+constexpr const char *kVenueCodes[] = {"GREEN", "SECOND", "THIRD"};
+constexpr size_t kVenueCount = sizeof(kVenueCodes) / sizeof(kVenueCodes[0]);
+
 struct Window {
   char date[11];
   uint8_t startHour;
@@ -24,7 +27,7 @@ struct Venue {
 
 struct Snapshot {
   Window window;
-  Venue venues[2];
+  Venue venues[kVenueCount];
 };
 
 enum class State : uint8_t { Loading, Ready, Error };
