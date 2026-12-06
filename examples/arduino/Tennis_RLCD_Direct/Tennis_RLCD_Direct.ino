@@ -138,7 +138,9 @@ static size_t nearbyLength = 0;
 #ifdef TENNIS_WITH_VOICE
 constexpr int kVoicePin = 0;
 enum class VoicePage { Idle, Record, Send, Confirm, Error };
+enum class VoiceTarget { Green, Nearby };
 static VoicePage voicePage = VoicePage::Idle;
+static VoiceTarget spokenTarget = VoiceTarget::Green;
 static bool pendingVoiceUpload = false;
 static char spokenDate[11] = {};
 static const char *spokenWeekday = nullptr;
@@ -270,22 +272,88 @@ static void drawNearbyEntry() {
 }
 
 #ifdef TENNIS_WITH_VOICE
+static void drawVoiceRect(int x, int y, int width, int height, bool white = false) {
+  lv_obj_t *rect = lv_obj_create(page);
+  lv_obj_remove_style_all(rect);
+  lv_obj_set_pos(rect, x, y);
+  lv_obj_set_size(rect, width, height);
+  lv_obj_set_style_bg_color(rect, white ? lv_color_white() : lv_color_black(), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(rect, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_clear_flag(rect, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void drawScoreDigit(uint8_t digit, int x, int y, bool white) {
+  // Segment order is top, upper right, lower right, bottom, lower left, upper left, middle.
+  static constexpr uint8_t masks[] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+  static constexpr uint8_t segments[][4] = {
+      {4, 0, 19, 6}, {21, 7, 6, 26}, {21, 41, 6, 26}, {4, 68, 19, 6},
+      {0, 41, 6, 26}, {0, 7, 6, 26}, {4, 34, 19, 6}};
+  for (size_t i = 0; i < sizeof(segments) / sizeof(segments[0]); ++i) {
+    if ((masks[digit] & (1u << i)) != 0) {
+      const auto &segment = segments[i];
+      drawVoiceRect(x + segment[0], y + segment[1], segment[2], segment[3], white);
+    }
+  }
+}
+
+static void drawScorePanel(uint8_t hour, int x, bool inverse) {
+  constexpr int top = 109;
+  constexpr int width = 172;
+  constexpr int height = 126;
+  constexpr int border = 5;
+  constexpr int digitY = top + 26;
+  const int digitX = x + 16;
+  drawVoiceRect(x, top, width, height);
+  if (!inverse) {
+    drawVoiceRect(x + border, top + border, width - 2 * border, height - 2 * border, true);
+  }
+  drawScoreDigit(hour / 10, digitX, digitY, inverse);
+  drawScoreDigit(hour % 10, digitX + 34, digitY, inverse);
+  drawVoiceRect(digitX + 67, digitY + 23, 6, 6, inverse);
+  drawVoiceRect(digitX + 67, digitY + 45, 6, 6, inverse);
+  drawScoreDigit(0, digitX + 79, digitY, inverse);
+  drawScoreDigit(0, digitX + 113, digitY, inverse);
+}
+
+static void addVoicePreviewLabel(const char *text, int x, int y, int width, lv_text_align_t alignment,
+                                 bool white = false) {
+  addLabel(text, x, y, width, alignment, white);
+  addLabel(text, x + 1, y, width, alignment, white);
+}
+
+static void drawVoicePreview() {
+  constexpr int margin = 14;
+  constexpr int rightPanel = 214;
+  constexpr int footer = 254;
+  const bool nearby = spokenTarget == VoiceTarget::Nearby;
+
+  drawBar(0, 46);
+  addVoicePreviewLabel(nearby ? "NEAR" : "GREEN", margin, 10, 121, LV_TEXT_ALIGN_LEFT, true);
+  addVoicePreviewLabel(nearby ? "金桥 10 KM" : "绿茵网球中心", 153, 10, 233, LV_TEXT_ALIGN_RIGHT, true);
+
+  addVoicePreviewLabel(spokenDate, margin, 59, 260, LV_TEXT_ALIGN_LEFT);
+  drawVoiceRect(316, 52, 70, 34);
+  addVoicePreviewLabel(spokenWeekday, 318, 57, 66, LV_TEXT_ALIGN_CENTER, true);
+  drawVoiceRect(margin, 93, kScreenWidth - 2 * margin, 3);
+
+  drawScorePanel(spokenRange.start, margin, false);
+  drawScorePanel(spokenRange.end, rightPanel, true);
+  drawVoiceRect(192, 170, 16, 4);
+
+  drawBar(footer, 4);
+  drawVoiceRect(kScreenWidth / 2, footer, kScreenWidth / 2, kScreenHeight - footer);
+  addVoicePreviewLabel("TAP BACK", margin, 267, 172, LV_TEXT_ALIGN_CENTER);
+  addVoicePreviewLabel("HOLD OK", rightPanel, 267, 172, LV_TEXT_ALIGN_CENTER, true);
+}
+
 static void drawVoicePage() {
   preparePage();
-  drawBar(0, 36);
-  addLabel("VOICE", 16, 7, 130, LV_TEXT_ALIGN_LEFT, true);
   if (voicePage == VoicePage::Confirm) {
-    char window[16];
-    char dateLabel[16];
-    snprintf(window, sizeof(window), "%02u:00-%02u:00", spokenRange.start, spokenRange.end);
-    snprintf(dateLabel, sizeof(dateLabel), "%s %s", spokenDate, spokenWeekday);
-    addLabel("绿茵网球中心", 16, 77, 368, LV_TEXT_ALIGN_CENTER);
-    addLabel(dateLabel, 16, 121, 368, LV_TEXT_ALIGN_CENTER);
-    addLabel(window, 16, 165, 368, LV_TEXT_ALIGN_CENTER);
-    addLabel("TAP BACK", 16, 271, 150);
-    addLabel("HOLD OK", 216, 271, 168, LV_TEXT_ALIGN_RIGHT);
+    drawVoicePreview();
     return;
   }
+  drawBar(0, 36);
+  addLabel("VOICE", 16, 7, 130, LV_TEXT_ALIGN_LEFT, true);
   if (voicePage == VoicePage::Record) {
     const auto state = tennis_voice::captureState();
     addLabel(state == tennis_voice::CaptureState::Starting ? "MIC" :
@@ -1026,14 +1094,25 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
   }
   const uint8_t *line = poll.body + prefixSize;
   const size_t length = poll.length - prefixSize;
-  if (length == 23 && memcmp(line, "GREEN,", 6) == 0 && line[16] == ',' && line[19] == ',' &&
-      line[22] == '\n' && asciiDigit(line[17]) && asciiDigit(line[18]) &&
-      asciiDigit(line[20]) && asciiDigit(line[21])) {
+  constexpr char greenPrefix[] = "GREEN,";
+  constexpr char nearbyPrefix[] = "NEAR,";
+  constexpr size_t windowSize = sizeof("YYYY-MM-DD,HH,HH\n") - 1;
+  const bool green = length == sizeof(greenPrefix) - 1 + windowSize &&
+                     memcmp(line, greenPrefix, sizeof(greenPrefix) - 1) == 0;
+  const bool nearby = length == sizeof(nearbyPrefix) - 1 + windowSize &&
+                      memcmp(line, nearbyPrefix, sizeof(nearbyPrefix) - 1) == 0;
+  if (green || nearby) {
+    const uint8_t *window = line + (nearby ? sizeof(nearbyPrefix) - 1 : sizeof(greenPrefix) - 1);
+    if (window[10] != ',' || window[13] != ',' || window[16] != '\n' || !asciiDigit(window[11]) ||
+        !asciiDigit(window[12]) || !asciiDigit(window[14]) || !asciiDigit(window[15])) {
+      voiceFailed("SAY AGAIN", "AM/PM + HOURS");
+      return;
+    }
     const TimeRange range = {
-        static_cast<uint8_t>((line[17] - '0') * 10 + line[18] - '0'),
-        static_cast<uint8_t>((line[20] - '0') * 10 + line[21] - '0')};
+        static_cast<uint8_t>((window[11] - '0') * 10 + window[12] - '0'),
+        static_cast<uint8_t>((window[14] - '0') * 10 + window[15] - '0')};
     char date[11] = {};
-    memcpy(date, line + 6, 10);
+    memcpy(date, window, sizeof(date) - 1);
     const char *weekday = tennis_calendar::weekdayLabel(date);
     if (weekday == nullptr) {
       voiceFailed("SAY AGAIN", "DATE");
@@ -1043,8 +1122,10 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
       memcpy(spokenDate, date, sizeof(spokenDate));
       spokenWeekday = weekday;
       spokenRange = range;
+      spokenTarget = nearby ? VoiceTarget::Nearby : VoiceTarget::Green;
       voicePage = VoicePage::Confirm;
-      Serial.printf("TENNIS_VOICE CHECK GREEN %s %02u %02u\n", spokenDate, range.start, range.end);
+      Serial.printf("TENNIS_VOICE CHECK %s %s %02u %02u\n", nearby ? "NEAR" : "GREEN",
+                    spokenDate, range.start, range.end);
       redraw();
       return;
     }
@@ -1371,6 +1452,17 @@ static void tapKey() {
   redraw();
 }
 
+static void openNearbyPage(const char *date, TimeRange range) {
+  memcpy(nearbyWindow.date, date, sizeof(nearbyWindow.date));
+  nearbyWindow.startHour = range.start;
+  nearbyWindow.endHour = range.end;
+  nearbySnapshot = {};
+  nearbyState = tennis_nearby::State::Loading;
+  rangePage = RangePage::Nearby;
+  ++networkGeneration;
+  pendingImmediatePoll = true;
+}
+
 static void leaveDatedPage(const char *date, RangePage next) {
   ++networkGeneration;
   pendingImmediatePoll = true;
@@ -1385,14 +1477,16 @@ static void holdKey() {
   if (voicePage != VoicePage::Idle) {
     if (voicePage == VoicePage::Confirm) {
       temporaryRange = spokenRange;
-      memcpy(previousRangeDate, spokenDate, sizeof(previousRangeDate));
-      ++networkGeneration;
-      pendingImmediatePoll = true;
-      clearCalendarData();
-      uiState = WiFi.status() == WL_CONNECTED ? UiState::ConnectingServer : UiState::ConnectingWiFi;
       voicePage = VoicePage::Idle;
-      Serial.printf("TENNIS_VOICE CONFIRMED %s %02u %02u\n",
-                    spokenDate, spokenRange.start, spokenRange.end);
+      if (spokenTarget == VoiceTarget::Nearby) {
+        openNearbyPage(spokenDate, spokenRange);
+        Serial.printf("TENNIS_VOICE CONFIRMED NEAR %s %02u %02u\n",
+                      spokenDate, spokenRange.start, spokenRange.end);
+      } else {
+        leaveDatedPage(spokenDate, RangePage::Calendar);
+        Serial.printf("TENNIS_VOICE CONFIRMED %s %02u %02u\n",
+                      spokenDate, spokenRange.start, spokenRange.end);
+      }
       redraw();
     }
     return;
@@ -1420,14 +1514,7 @@ static void holdKey() {
     }
   } else if (rangePage == RangePage::Detail) {
     if (detailCard == DetailCard::Nearby) {
-      memcpy(nearbyWindow.date, detailWindow.date, sizeof(nearbyWindow.date));
-      nearbyWindow.startHour = detailWindow.startHour;
-      nearbyWindow.endHour = detailWindow.endHour;
-      nearbySnapshot = {};
-      nearbyState = tennis_nearby::State::Loading;
-      rangePage = RangePage::Nearby;
-      ++networkGeneration;
-      pendingImmediatePoll = true;
+      openNearbyPage(detailWindow.date, {detailWindow.startHour, detailWindow.endHour});
     } else if (detailCard == DetailCard::Settings) {
       draftRange = monitoredRange;
       leaveDatedPage(detailWindow.date, RangePage::Start);

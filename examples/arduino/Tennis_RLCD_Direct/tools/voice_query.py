@@ -1,4 +1,4 @@
-"""Turn one short Mandarin utterance into a Green Tennis query preview."""
+"""Turn a short Mandarin utterance into a Tennis query preview."""
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -32,7 +32,10 @@ DAY = re.compile(
 DAY_PERIOD = re.compile(rf"[,、]*(?P<period>{PERIOD})")
 CLOCK_NUMBER = re.compile(NUM)
 PUNCTUATION = r"[,。!?、;·]"
-GREEN = re.compile(r"[绿綠][茵荫阴音](?:网球(?:运动)?中心|网球场|网球馆|球场)?|律因网球中心")
+SCOPE = re.compile(
+    r"(?P<GREEN>[绿綠][茵荫阴音](?:网球(?:运动)?中心|网球场|网球馆|球场)?|律因网球中心)"
+    r"|(?P<NEAR>附近(?:的?(?:网球场馆|网球场|网球馆|场馆|球场))?)"
+)
 FILLER = re.compile(
     r"(?:请|麻烦|帮我|我想|查询|查找|查|差|看|找|一下|的|在|有没有|是否有|有空|"
     r"还有|有场|空位|空场|场地|余场|球场|能预订|可以预订|能订|可订|预订|打球|吗|么|呢|谢谢)*"
@@ -104,7 +107,7 @@ def _hour(clock, period):
 
 
 def query_preview(transcript, *, now=None):
-    """Accept one day and hour range for the configured Green venue."""
+    """Accept one scope, date and hour range. An omitted scope defaults to Green."""
     text = unicodedata.normalize("NFKC", transcript).lower()
     # A break between digits must not silently turn a fragmented clock into a new one.
     if re.search(r"(?<=[0-9零〇一二两三四五六七八九十])\s+(?=[0-9零〇一二两三四五六七八九十])", text):
@@ -115,10 +118,11 @@ def query_preview(transcript, *, now=None):
     if len(text) > 160:
         return error_wire("UNAVAILABLE")
 
-    venues = list(GREEN.finditer(text))
+    scopes = list(SCOPE.finditer(text))
     days = list(DAY.finditer(text))
-    if len(venues) > 1:
+    if len(scopes) > 1:
         return error_wire("VENUE")
+    scope = scopes[0].lastgroup if scopes else "GREEN"
     if len(days) != 1:
         return error_wire("DATE")
     day_match = days[0]
@@ -132,7 +136,7 @@ def query_preview(transcript, *, now=None):
     if not 0 <= (selected - today).days <= 13 - today.weekday():
         return error_wire("DATE")
 
-    # A period before a venue belongs to the day. A period next to a clock
+    # A period before a scope belongs to the day. A period next to a clock
     # remains attached to that clock so an explicit AM-to-PM span still works.
     detached_period = DAY_PERIOD.match(text, day_match.end())
     if detached_period and CLOCK_NUMBER.match(text, detached_period.end()):
@@ -161,7 +165,7 @@ def query_preview(transcript, *, now=None):
 
     tail = []
     end_of_previous = 0
-    for match in sorted([*venues, day_match, time_match], key=lambda field: field.start()):
+    for match in sorted([*scopes, day_match, time_match], key=lambda field: field.start()):
         if match.start() < end_of_previous:
             return error_wire("TIME")
         tail.append(text[end_of_previous:match.start()])
@@ -170,8 +174,10 @@ def query_preview(transcript, *, now=None):
     remainder = re.sub(PUNCTUATION, "", "".join(tail))
     if not FILLER.fullmatch(remainder):
         clock_fragment = ":" in remainder or re.search(rf"{NUM}分", remainder)
-        return error_wire("TIME" if venues or clock_fragment else "VENUE")
-    return f"{VOICE_PREFIX}GREEN,{selected.isoformat()},{start:02d},{end:02d}\n".encode("ascii")
+        if scope == "NEAR":
+            clock_fragment = clock_fragment or re.search(rf"{NUM}[点时]", remainder)
+        return error_wire("TIME" if clock_fragment or (scopes and scope == "GREEN") else "VENUE")
+    return f"{VOICE_PREFIX}{scope},{selected.isoformat()},{start:02d},{end:02d}\n".encode("ascii")
 
 
 class VoiceRecognizer:

@@ -504,6 +504,8 @@ PY
 
 回归「明天」和「周六」时，用 VPS 的北京时间核对具体日期，并分别检查早晚场。未能明确日期或早晚的请求应返回 `ERROR,DATE` 或 `ERROR,TIME`，板端显示 `SAY AGAIN`。只有长按确认才按预览的日期和时段查询。 [相对日期和早晚时段复测](../examples/arduino/Tennis_RLCD_Voice/README.md#2026-12-06-相对日期和早晚时段复测)
 
+支持语音附近查询的固件可以识别「查附近，明天晚上六点到八点」。部署新版 `voice_query.py` 后，语音 POST 返回 `TENNIS_VOICE1` 和 `NEAR,YYYY-MM-DD,HH,HH`。板端先显示黑白计分牌预览，长按 `KEY` 确认后再发送同条件的三场馆 GET 请求。 [语音附近查询操作与实机结果](../examples/arduino/Tennis_RLCD_Voice/README.md#2026-12-06-附近语音实机验证)
+
 如需停用语音，从当前启动配置移除两项语音环境变量或对应的命令行参数，重启显示服务并用开发板验证日历回读。
 
 ## 9. 金桥站附近场馆

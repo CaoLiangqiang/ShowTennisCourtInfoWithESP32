@@ -19,6 +19,7 @@ from voice_query import ASR_TIMEOUT, MAX_PCM_BYTES, MIN_PCM_BYTES, VoiceRecogniz
 
 TODAY = datetime(2026, 12, 6, 11, tzinfo=SHANGHAI)
 PREVIEW = b"TENNIS_VOICE1\nGREEN,2026-12-07,18,20\n"
+NEARBY_PREVIEW = b"TENNIS_VOICE1\nNEAR,2026-12-07,18,20\n"
 PCM = bytes(MIN_PCM_BYTES)
 SNAPSHOT = ["Green", "06:00", "07:00", "F", "1", "Now"]
 HEADERS = {
@@ -65,6 +66,32 @@ class VoiceQueryTest(TestCase):
         ):
             with self.subTest(transcript=transcript):
                 self.assertEqual(query_preview(transcript, now=TODAY), expected)
+
+    def test_nearby_query_formats(self):
+        for transcript, expected in (
+            ("查附近，明天晚上六点到八点", NEARBY_PREVIEW),
+            ("查附近场馆明天晚上六点到八点", NEARBY_PREVIEW),
+            ("明晚附近球场六点到八点有场吗", NEARBY_PREVIEW),
+            ("帮我查明天附近的网球场18:00到20:00", NEARBY_PREVIEW),
+            ("查附近网球场周六早上六点到八点", b"TENNIS_VOICE1\nNEAR,2026-12-12,06,08\n"),
+        ):
+            with self.subTest(transcript=transcript):
+                self.assertEqual(query_preview(transcript, now=TODAY), expected)
+
+    def test_nearby_rejects_mixed_scopes_unknown_venues_and_uncertain_windows(self):
+        for transcript, reason in (
+            ("查附近和绿茵明天晚上六点到八点", "VENUE"),
+            ("查附近场馆和附近网球场明天晚上六点到八点", "VENUE"),
+            ("查附近的禹洲国际网球场明天晚上六点到八点", "VENUE"),
+            ("查陆家嘴附近明天晚上六点到八点", "VENUE"),
+            ("查附近晚上六点到八点", "DATE"),
+            ("查附近明天和周六晚上六点到八点", "DATE"),
+            ("查附近明天六点到八点", "TIME"),
+            ("查附近明天晚上六点到八点半", "TIME"),
+            ("查附近明天晚上六点到八点到九点", "TIME"),
+        ):
+            with self.subTest(transcript=transcript):
+                self.assertEqual(query_preview(transcript, now=TODAY), error_wire(reason))
 
     def test_relative_days_and_matching_morning_or_evening_forms(self):
         for transcript, expected in (
@@ -192,12 +219,17 @@ class VoiceHttpTest(TestCase):
             connection.close()
 
     def test_preview_does_not_read_or_write_calendar(self):
-        recognize = Mock(return_value=PREVIEW)
-        recovery = Mock(spec=["calendar_response", "response"])
-        with self.server(recognize, recovery=recovery) as port:
-            self.assertEqual(self.request(port), (200, PREVIEW))
-        recognize.assert_called_once_with(PCM)
-        self.assertEqual(recovery.mock_calls, [])
+        for transcript, expected in (
+            ("查绿茵明天晚上六点到八点", PREVIEW),
+            ("查附近，明天晚上六点到八点", NEARBY_PREVIEW),
+        ):
+            with self.subTest(transcript=transcript):
+                recognize = Mock(return_value=query_preview(transcript, now=TODAY))
+                recovery = Mock()
+                with self.server(recognize, recovery=recovery) as port:
+                    self.assertEqual(self.request(port), (200, expected))
+                recognize.assert_called_once_with(PCM)
+                self.assertEqual(recovery.mock_calls, [])
 
     def test_authentication_and_request_validation_precede_recognition(self):
         recognize = Mock(return_value=PREVIEW)
