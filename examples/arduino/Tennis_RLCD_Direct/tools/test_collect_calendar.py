@@ -81,7 +81,7 @@ class CalendarEvidenceTests(unittest.TestCase):
     def test_main_publishes_whole_grid_and_legacy_windows_from_one_capture(self):
         late = slot(1080, 1200, "Court 3")
         early = slot(360, 420, "Court 1")
-        midday = slot(720, 780, "Court 2")
+        midday = {**slot(720, 780, "Court 2"), "price_fen": 16000}
         calls, published = [], []
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -90,7 +90,7 @@ class CalendarEvidenceTests(unittest.TestCase):
 
             def fake_capture(project, monitor, day, start, end, timeout, *, day_end):
                 calls.append((day, day_end, start, end, timeout))
-                return snapshot([early, {**midday, "price_fen": 16000}, late], day=day)
+                return snapshot([early, midday, late], day=day)
 
             def fake_publish(path, value):
                 published.append((path, value))
@@ -131,6 +131,19 @@ class CalendarEvidenceTests(unittest.TestCase):
                                                        freshness=collect_calendar.RETAINED_CAPTURE)
         self.assertEqual("F", cached["state"])
 
+    def test_grid_omits_prices_without_stable_available_integer_evidence(self):
+        priced = slot(360, 420)
+        readings = [*({**priced, "price_fen": price} for price in (0, 1_000_000)),
+                    priced,
+                    *({**priced, "price_fen": price} for price in (None, True, "12000", 12000.0, -1, 1_000_001)),
+                    {**priced, "stable": False, "price_fen": 12000},
+                    {**priced, "status": "sold", "price_fen": 12000},
+                    {**priced, "status": "unknown", "price_fen": 12000}]
+        day = snapshot(readings)["venues"][0]["days"][DAY]
+        normalized = collect_calendar._normalize_grid(day, NOW, collect_calendar.FRESH_CAPTURE)["slots"]
+        self.assertEqual(len(readings), len(normalized))
+        self.assertEqual([0, 1_000_000], [item["price_fen"] for item in normalized if "price_fen" in item])
+
     def test_retained_observations_and_replacement_are_date_wise(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "calendar.json"
@@ -158,7 +171,8 @@ class CalendarEvidenceTests(unittest.TestCase):
                 "date": following_day, "period": "E", "state": "U",
                 "captured_at": (NOW - timedelta(minutes=5)).isoformat(),
             }]}), encoding="utf-8")
-            old = snapshot([slot(720, 780)], day=following_day, captured_at=NOW - timedelta(minutes=16))
+            old_slots = [{**slot(720, 780), "price_fen": 16000}, slot(780, 840)]
+            old = snapshot(old_slots, day=following_day, captured_at=NOW - timedelta(minutes=16))
             old["venues"][0]["days"]["2026-12-08"] = {
                 "coverage": "partial", "captured_at": (NOW - timedelta(minutes=36)).isoformat(),
                 "slots": [slot(720, 780)],
@@ -199,6 +213,7 @@ class CalendarEvidenceTests(unittest.TestCase):
         self.assertEqual(1, len(grids))
         days = grids[0]["venues"][0]["days"]
         self.assertEqual({next_day, following_day}, set(days))
+        self.assertEqual(old_slots, days[following_day]["slots"])
         self.assertEqual(NOW - timedelta(minutes=16), datetime.fromisoformat(days[following_day]["captured_at"]))
         calendar_writes = [value for path, value in writes if path.name == "calendar.json"]
         self.assertEqual([(next_day, "E"), (next_day, "L"), (following_day, "E")], [

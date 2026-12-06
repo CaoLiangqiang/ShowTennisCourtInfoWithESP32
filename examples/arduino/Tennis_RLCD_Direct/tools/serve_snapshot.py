@@ -208,6 +208,25 @@ class DisplayRecovery:
             return b"TENNIS_WAIT_STOCK\n", TEXT
         return calendar, TEXT
 
+    def detail_response(self, calendar_path, detail, *, timetable=False):
+        """Use the calendar recovery cutoff for the selected court detail."""
+        immediate, current_time, now = self._state_response()
+        if immediate is not None:
+            return immediate
+        from calendar_snapshot import CalendarUnavailable
+        from court_detail import detail_header, load_detail_wire
+
+        try:
+            body, fresh_grid = load_detail_wire(
+                calendar_path, detail, now=current_time, not_before=self.calendar_not_before, timetable=timetable,
+            )
+        except CalendarUnavailable:
+            body, fresh_grid = detail_header(detail, timetable=timetable), False
+        if self.calendar_not_before is not None and not fresh_grid:
+            self._schedule_collection_if_needed(now, self.calendar_not_before)
+            return b"TENNIS_WAIT_STOCK\n", TEXT
+        return body, TEXT
+
 
 class SnapshotServer(ThreadingHTTPServer):
     request_queue_size = 4
@@ -290,11 +309,18 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         display_request = self.headers.get_all(DISPLAY_HEADER) == ["1"]
         calendar_values = self.headers.get_all(CALENDAR_HEADER) if display_request else None
         window = None
+        detail = None
+        timetable = False
         if calendar_values and calendar_values != ["1"]:
             from calendar_snapshot import parse_window_header
+            from court_detail import parse_detail_header
 
-            window = parse_window_header(calendar_values[0]) if len(calendar_values) == 1 else None
-            if window is None:
+            if len(calendar_values) == 1:
+                window = parse_window_header(calendar_values[0])
+                if window is None:
+                    timetable = calendar_values[0].startswith("4,")
+                    detail = parse_detail_header(calendar_values[0], timetable=timetable)
+            if window is None and detail is None:
                 self.send_plain(400, b"Invalid calendar window\n")
                 return
             if self.server.recovery is None or self.server.calendar_path is None:
@@ -303,7 +329,12 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if (self.server.recovery is not None and self.server.calendar_path is not None
                 and calendar_values):
             with self.server.recovery_lock:
-                body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
+                if detail is not None:
+                    body, content_type = self.server.recovery.detail_response(
+                        self.server.calendar_path, detail, timetable=timetable,
+                    )
+                else:
+                    body, content_type = self.server.recovery.calendar_response(self.server.calendar_path, window=window)
             self.send_plain(200, body, {DISPLAY_HEADER: "1", CALENDAR_HEADER: calendar_values[0]},
                             content_type=content_type)
             return

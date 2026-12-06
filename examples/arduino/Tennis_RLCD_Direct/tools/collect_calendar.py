@@ -70,7 +70,7 @@ def capture_batches(days):
 
 
 def _valid_slot(slot):
-    """Return a bounded reading with an explicit stability flag."""
+    """Return a bounded reading and retain a verified price when present."""
     if not isinstance(slot, dict):
         return None
     start, end = slot.get("start"), slot.get("end")
@@ -85,8 +85,12 @@ def _valid_slot(slot):
         return None
     if not isinstance(slot.get("stable"), bool):
         return None
-    return {"start": start, "end": end, "court": court, "stable": slot["stable"],
-            "status": slot["status"]}
+    reading = {"start": start, "end": end, "court": court, "stable": slot["stable"],
+               "status": slot["status"]}
+    price = slot.get("price_fen")
+    if reading["stable"] and reading["status"] == "available" and type(price) is int and 0 <= price <= 1_000_000:
+        reading["price_fen"] = price
+    return reading
 
 
 def _merged_available_minutes(slots, start, end):
