@@ -516,13 +516,13 @@ PY
 2. 长按 `KEY` 进入场地详情，短按到 `NEAR`，再长按打开。
 3. 同一屏对照两家场馆的距离、可订结果、已核实的合计起价和采集时间。两家使用页头所示的同一日期和时段，`CAP` 分别对应各家的观察。短按刷新这一页，长按回到日历。
 
-已确认同一片场覆盖整个时段时显示完整可订片数。只确认至少一小时时显示 `1H OPEN`。只有完整核实无可订时才显示 `NO OPEN`。缺失、过期或有冲突的记录显示未知。价格使用该区间逐小时核实的金额。
+已确认同一片场覆盖整个时段时显示可订片数。只确认至少一小时时显示 `1H OPEN`。只有完整核实无可订时才显示 `NO OPEN`。所选时段的证据不足时显示 `UNKNOWN` 和 `CAP --`。`FROM` 表示已核实的最低合计价，按同一片场在该时段的逐小时价格求和。
 
 ### VPS 采集配置
 
 设备通过同一个认证 HTTPS 地址请求 `X-Tennis-Calendar: 5,YYYY-MM-DD,HH,HH`，响应为 `TENNIS_NEAR1`。部署时同时携带 `nearby_snapshot.py` 和同目录的 `nearby_jinqiao.json`。绿茵继续写入日历网格缓存，第二家使用私有运行目录的 `nearby-second-grids.json`。板端串口命令 `TENNIS_NEAR_STATUS` 可核对全部字段。
 
-先确认 `tennis-monitor.service`、绿茵采集和认证 HTTPS 接口在同一 VPS 运行。禹洲使用已实采的私有 `diagnose_scroll_morning.py` 和同目录的 `collect.py`。从本地私有迁移包的 `.local/tennis-nearby/` 取出这两个文件，恢复到 VPS 部署账号下的 `~/.config/tennis/nearby-second/`，目录权限为 `0700`，文件权限为 `0600`。采集器复用 `~/.config/tennis/green-session.json` 及其 `screen_config` 指向的绿茵窗口配置，从中生成 `probe-window.json`。它也复用现有 Tennis 虚拟环境、微信窗口和中英文 OCR 环境。
+先确认 `tennis-monitor.service`、绿茵采集和认证 HTTPS 接口在同一 VPS 运行。禹洲采集入口 `diagnose_scroll_morning.py` 与时段缓存模块 `collect.py` 位于 [本仓库的禹洲采集目录](../deploy/tennis-display/yuzhou/)。两者依赖 VPS 上的私有 `~/tennis` 源码和虚拟环境，复用 `~/.config/tennis/green-session.json`、其 `screen_config` 指向的窗口配置、现有微信窗口和中英文 OCR 环境。`probe-window.json` 每次运行时生成。
 
 在 `~/.config/tennis-display/display.env` 更新第二家脚本的绝对路径。下例使用 `ubuntu` 账号。
 
@@ -530,11 +530,18 @@ PY
 TENNIS_DISPLAY_NEARBY_CAPTURE=/home/ubuntu/.config/tennis/nearby-second/diagnose_scroll_morning.py
 ```
 
-把新版显示侧源码部署到 VPS，将 `deploy/tennis-display/tennis-display-nearby-collect.service` 安装到 `~/.config/systemd/user/`。在同目录的 `tennis-display-green-collect.service.d/nearby-after-green.conf` 中写入以下配置。绿茵采集成功退出后，才串行启动第二家。
+新版显示侧源码部署到 VPS 后，从源码根目录安装采集脚本和用户单元。绿茵采集成功退出后，才串行启动第二家。
 
-```ini
-[Unit]
-OnSuccess=tennis-display-nearby-collect.service
+```sh
+capture="$HOME/.config/tennis/nearby-second"
+units="$HOME/.config/systemd/user"
+trigger="$units/tennis-display-green-collect.service.d"
+install -d -m 0700 "$capture"
+install -m 0600 deploy/tennis-display/yuzhou/diagnose_scroll_morning.py \
+  deploy/tennis-display/yuzhou/collect.py "$capture/"
+mkdir -p "$trigger"
+install -m 0644 deploy/tennis-display/tennis-display-nearby-collect.service "$units/"
+install -m 0644 deploy/tennis-display/tennis-display-green-collect.service.d/nearby-after-green.conf "$trigger/"
 ```
 
 重新加载单元并检查依赖。手动验收前先确认绿茵采集处于空闲状态，两家复用同一个受控微信窗口的会话锁。
@@ -546,7 +553,7 @@ systemctl --user show tennis-display-green-collect.service -p OnSuccess -p Activ
 systemctl --user show tennis-display-nearby-collect.service -p LoadState
 ```
 
-绿茵空闲时，可用 `systemctl --user start tennis-display-nearby-collect.service` 单独验证第二家。该单元使用现有 Tennis 虚拟环境，将上海当地的次日日期通过 `--date` 交给私有脚本。当前试运行以核实次日 `07:00–08:00` 为发布门槛，并写入同次读到的其他已核实小时。下一步用开发板打开同日期、同时段的 `NEAR`，核对 `TENNIS_NEAR_STATUS` 和当前 VPS 响应。部署凭据及采集私有配置都在 Git 忽略的本地或 VPS 目录保管。
+绿茵空闲时，可用 `systemctl --user start tennis-display-nearby-collect.service` 单独验证第二家。该单元使用现有 Tennis 虚拟环境，把北京时间当天至第二个周日的日期通过重复的 `--date` 参数交给私有脚本。采集器在同一个受控微信会话下逐日期核对预约网格，每核实一天便单独更新当天的缓存及采集时间。场馆尚未开放的日期、无法核对的小时及超过 35 分钟的缓存显示未知。用开发板打开同日期、同时段的 `NEAR`，核对 `TENNIS_NEAR_STATUS` 和当前 VPS 响应。部署凭据及采集私有配置都在 Git 忽略的本地或 VPS 目录保管。
 
 ### 2026-12-06 附近页实机对照
 
@@ -558,3 +565,17 @@ systemctl --user show tennis-display-nearby-collect.service -p LoadState
 | 禹洲国际网球场 | 0.650 km | 1 片 | 100 元 | 12/06 20:24:19 |
 
 禹洲的现行采集配置核对金港路 333 号、网格日期及室外 1 号场的小时边界。该轮核实的禹洲网格只覆盖 `03:00–08:00`，其他日期和时段以各轮实际读取结果为准。
+
+### 逐日采集实机复验
+
+本轮 VPS 的调度范围为北京时间 `2026-12-06` 至 `2026-12-13`。开发板通过 Wi-Fi 直连认证 HTTPS。逐次核对了屏幕页头和余场、板端串口结果以及 VPS 响应。
+
+| 查询日期与时段 | 绿茵 | 禹洲 |
+| --- | --- | --- |
+| `12/08 07:00–08:00` | `3 OPEN`，`CAP 12/06 20:39:54` | `UNKNOWN`，`CAP --` |
+| `12/07 08:00–09:00` | `3 OPEN`，`CAP 12/06 20:39:09` | `1 OPEN`，`CAP 12/06 20:55:38` |
+| `12/08 08:00–09:00` | `UNKNOWN`，`CAP --` | `1 OPEN`，`CAP 12/06 20:59:58` |
+
+第一组从日历短按选日期后进入 `NEAR`。第二组用 BOOT 语音临时切换日期和时段，确认后再进入 `NEAR`。第三组维持第二组的时段，用 KEY 改到下一日，验证两家的可订数和 `CAP` 都按新日期读取。
+
+同轮 VPS 批次实际写入禹洲 `12/07–12/12` 的独立记录。`12/06` 的场号未通过核验，`12/13` 的日期卡在有限次横向滚动后仍未能核验，这两天的禹洲结果为 `UNKNOWN / CAP --`。

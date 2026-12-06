@@ -120,7 +120,28 @@ class NearbySnapshotTest(unittest.TestCase):
         ):
             with self.subTest(slots=slots, coverage=coverage, inventory=inventory):
                 self.publish(SECOND, {DAY: observation(slots, coverage=coverage)}, inventory=inventory)
-                self.assertEqual((wire(f"N,0,-,{STAMP}", f"U,0,-,{STAMP}"), True), self.nearby())
+                self.assertEqual((wire(f"N,0,-,{STAMP}", "U,0,-,-"), True), self.nearby())
+
+    def test_date_and_window_changes_use_only_matching_evidence(self):
+        sunday = "2026-12-20"
+        later_stamp = "2026-12-07 04:05:04"
+        self.publish(GREEN, {
+            DAY: observation([slot(18, price=8000)]),
+            sunday: observation([slot(18, price=12000)]),
+        })
+        self.publish(SECOND, {
+            DAY: observation([slot(18, price=10000)]),
+            sunday: observation([slot(19, price=16000)], captured=NOW - timedelta(seconds=2)),
+        })
+        for day, start, green, second in (
+            (DAY, 18, f"F,1,8000,{STAMP}", f"F,1,10000,{STAMP}"),
+            (sunday, 18, f"F,1,12000,{STAMP}", "U,0,-,-"),
+            (sunday, 19, "U,0,-,-", f"F,1,16000,{later_stamp}"),
+            ("2026-12-19", 18, "U,0,-,-", "U,0,-,-"),
+        ):
+            with self.subTest(day=day, start=start):
+                self.assertEqual((wire(green, second, day=day, start=start, end=start + 1), True),
+                                 self.nearby(f"5,{day},{start},{start + 1}"))
 
     def test_missing_stale_wrong_day_future_and_replay_are_unknown(self):
         self.publish(GREEN, {DAY: observation([slot(18, price=10000), slot(19, price=12000)],

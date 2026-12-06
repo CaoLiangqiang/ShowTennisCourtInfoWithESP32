@@ -210,7 +210,7 @@ static void drawVenue(lv_obj_t *page, const Venue &venue, int y) {
     fill(page, kLeft, y + 33, 108, 23, true);
   } else {
     snprintf(state, sizeof(state), "%s", venue.state == 'H' ? "1H OPEN" :
-                                        venue.state == 'N' ? "NO OPEN" : "--");
+                                        venue.state == 'N' ? "NO OPEN" : "UNKNOWN");
   }
   addText(page, state, kLeft + 6, y + 35, 100, &lv_font_montserrat_16, LV_TEXT_ALIGN_LEFT, full, true);
 

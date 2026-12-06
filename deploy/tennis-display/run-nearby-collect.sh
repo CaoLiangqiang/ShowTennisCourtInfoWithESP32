@@ -1,5 +1,5 @@
 #!/bin/sh
-# Refresh the one enrolled second venue through the existing private Tennis session.
+# Refresh the second venue over the same two-Sunday horizon as the calendar.
 set -eu
 
 monitor_root=${TENNIS_MONITOR_PROJECT:-"$HOME/tennis"}
@@ -11,7 +11,16 @@ case "$capture_script" in
 esac
 
 [ -f "$capture_script" ] || exit 2
-target_date=$(TZ=Asia/Shanghai date -I -d tomorrow)
+today=$(TZ=Asia/Shanghai date -I)
+weekday=$(TZ=Asia/Shanghai date -d "$today" +%u)
+last_offset=$((14 - weekday))
+set --
+offset=0
+while [ "$offset" -le "$last_offset" ]; do
+    day=$(TZ=Asia/Shanghai date -I -d "$today + $offset days")
+    set -- "$@" --date "$day"
+    offset=$((offset + 1))
+done
 cd "$monitor_root"
-exec /usr/bin/timeout --signal=TERM --kill-after=6s 190s \
-    "$monitor_root/.venv/bin/python" "$capture_script" --date "$target_date"
+exec /usr/bin/timeout --signal=TERM --kill-after=6s 595s \
+    "$monitor_root/.venv/bin/python" "$capture_script" --budget 550 "$@"

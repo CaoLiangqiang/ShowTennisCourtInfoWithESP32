@@ -180,7 +180,8 @@ def load_nearby_wire(calendar_path, query, *, now, not_before=None, registry_pat
             fresh_grid = True
             if candidate == selected:
                 state, count, price = _summarize(observation, venue, start, end)
-                timestamp = captured_at.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+                if state != "U":
+                    timestamp = captured_at.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
                 break
         body.append(f"{code},{name},{distance_m},{state},{count},{price if price is not None else '-'},{timestamp}\n")
     wire = "".join(body).encode("utf-8")
