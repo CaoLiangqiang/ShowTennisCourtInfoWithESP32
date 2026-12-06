@@ -445,22 +445,48 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         if length < MIN_PCM_BYTES or length % 2:
             self.send_plain(400, b"Invalid PCM length\n")
             return
-        if not self.server.voice_lock.acquire(blocking=False):
-            self.send_plain(200, error_wire("BUSY"))
-            return
+        voice_acquired = self.server.voice_lock.acquire(blocking=False)
+        upload_ms = asr_ms = response_ms = 0
+        status, outcome = 0, "error"
         try:
+            if voice_acquired:
+                started = time.monotonic_ns()
+                try:
+                    pcm = self._read_pcm(length)
+                except TimeoutError:
+                    status, body, outcome = 408, b"Audio upload timeout\n", "upload_timeout"
+                else:
+                    if pcm is None:
+                        status, body, outcome = 400, b"Incomplete audio\n", "incomplete"
+                finally:
+                    upload_ms = (time.monotonic_ns() - started) // 1_000_000
+                if status == 0:
+                    started = time.monotonic_ns()
+                    try:
+                        body = self.server.voice_recognizer(pcm)
+                    finally:
+                        asr_ms = (time.monotonic_ns() - started) // 1_000_000
+                    status, outcome = 200, "reply"
+            else:
+                status, body, outcome = 200, error_wire("BUSY"), "busy"
+            started = time.monotonic_ns()
             try:
-                pcm = self._read_pcm(length)
+                self.send_plain(status, body)
             except TimeoutError:
-                self.send_plain(408, b"Audio upload timeout\n")
-                return
-            if pcm is None:
-                self.send_plain(400, b"Incomplete audio\n")
-                return
-            response = self.server.voice_recognizer(pcm)
-            self.send_plain(200, response)
+                outcome = "response_timeout"
+            finally:
+                response_ms = (time.monotonic_ns() - started) // 1_000_000
+        except ConnectionError:
+            outcome = "client_disconnect"
         finally:
-            self.server.voice_lock.release()
+            if voice_acquired:
+                self.server.voice_lock.release()
+            # Report after the response and release. No request or recognition content belongs here.
+            try:
+                print(f"TENNIS_VOICE_TIMING status={status} pcm_bytes={length} upload_ms={upload_ms} "
+                      f"asr_ms={asr_ms} response_ms={response_ms} outcome={outcome}", file=sys.stderr, flush=True)
+            except OSError:
+                pass
 
 
 def build_parser():

@@ -13,6 +13,8 @@ MIN_PCM_BYTES = 12_800
 MAX_PCM_BYTES = 160_000
 VOICE_PREFIX = "TENNIS_VOICE1\n"
 ASR_TIMEOUT = 7
+ASR_MIN_AVAILABLE_KIB = 256 * 1024
+MEMINFO_PATH = Path("/proc/meminfo")
 
 NUM = r"(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})"
 PERIOD = r"(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|晚上|晚间|夜里|夜间|早|晚)"
@@ -180,12 +182,23 @@ def query_preview(transcript, *, now=None):
     return f"{VOICE_PREFIX}{scope},{selected.isoformat()},{start:02d},{end:02d}\n".encode("ascii")
 
 
+def _memory_too_low_for_asr():
+    try:
+        meminfo = MEMINFO_PATH.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return False
+    match = re.search(r"^MemAvailable:[ \t]*([0-9]+)[ \t]+kB[ \t]*$", meminfo, re.MULTILINE)
+    return match is not None and int(match[1]) < ASR_MIN_AVAILABLE_KIB
+
+
 class VoiceRecognizer:
     def __init__(self, python_path, model_dir):
         child = Path(__file__).with_name("voice_asr.py")
         self.command = (str(python_path), str(child), "--model", str(model_dir))
 
     def __call__(self, pcm):
+        if _memory_too_low_for_asr():
+            return error_wire("BUSY")
         try:
             result = subprocess.run(self.command, input=pcm, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     timeout=ASR_TIMEOUT, check=True)

@@ -137,6 +137,7 @@ static size_t nearbyLength = 0;
 
 #ifdef TENNIS_WITH_VOICE
 constexpr int kVoicePin = 0;
+constexpr uint16_t kVoiceReadTimeoutMs = 18000;
 enum class VoicePage { Idle, Record, Send, Confirm, Error };
 enum class VoiceTarget { Green, Nearby };
 static VoicePage voicePage = VoicePage::Idle;
@@ -844,6 +845,7 @@ static void fetchSnapshot(SnapshotPoll &poll) {
   http.addHeader("X-Tennis-Display", "1");
 #ifdef TENNIS_WITH_VOICE
   if (poll.audioLength != 0) {
+    http.setTimeout(kVoiceReadTimeoutMs);
     http.addHeader("Content-Type", "application/octet-stream");
     http.addHeader("X-Tennis-Voice", "1");
     poll.status = http.POST(const_cast<uint8_t *>(poll.audio), poll.audioLength);
@@ -922,7 +924,18 @@ static void fetchSnapshot(SnapshotPoll &poll) {
 static void fetchSnapshots(void *) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#ifdef TENNIS_WITH_VOICE
+    const uint32_t startedAt = millis();
+#endif
     fetchSnapshot(snapshotPoll);
+#ifdef TENNIS_WITH_VOICE
+    if (snapshotPoll.audioLength != 0) {
+      const uint32_t elapsedMs = millis() - startedAt;
+      Serial.printf("TENNIS_VOICE TIMING HTTP %d PCM %u MS %lu BODY %u\n", snapshotPoll.status,
+                    static_cast<unsigned>(snapshotPoll.audioLength), static_cast<unsigned long>(elapsedMs),
+                    static_cast<unsigned>(snapshotPoll.length));
+    }
+#endif
     memset(snapshotPoll.credentials, 0, sizeof(snapshotPoll.credentials));
     snapshotReady.store(true, std::memory_order_release);
   }
@@ -1083,7 +1096,7 @@ static void applyVoiceResult(const SnapshotPoll &poll, bool current) {
   tennis_voice::clearCapture();
   if (!current || poll.error != nullptr || poll.status != HTTP_CODE_OK) {
     Serial.printf("TENNIS_VOICE HTTP %d\n", poll.status);
-    voiceFailed("VOICE OFFLINE", nullptr);
+    voiceFailed(current && poll.status == HTTP_CODE_GATEWAY_TIMEOUT ? "SERVER TIMEOUT" : "VOICE OFFLINE", nullptr);
     return;
   }
   constexpr char prefix[] = "TENNIS_VOICE1\n";
@@ -1297,7 +1310,7 @@ static void serviceNetwork() {
     // worker receives a private copy so USB provisioning can replace it safely.
     const size_t credentialsSize = config.caCert - config.endpoint + strlen(config.caCert) + 1;
     memcpy(snapshotPoll.credentials, config.endpoint, credentialsSize);
-    snapshotPoll.timeoutMs = currentHttpTimeoutMs();
+    snapshotPoll.timeoutMs = sendingVoice ? kHttpTimeoutMs : currentHttpTimeoutMs();
     snapshotPoll.networkGeneration = networkGeneration;
     snapshotPoll.range = range;
     snapshotPoll.nearby = sendingNearby;

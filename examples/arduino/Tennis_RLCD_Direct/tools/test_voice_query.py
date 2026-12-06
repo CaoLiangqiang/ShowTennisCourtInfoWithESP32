@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPConnection
 from pathlib import Path
+from queue import Queue
 from struct import pack
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -170,7 +171,8 @@ class VoiceQueryTest(TestCase):
         recognizer = VoiceRecognizer("/venv/bin/python", "/models/mandarin")
         transcript = "查明天绿茵网球中心晚上六点到八点"
         result = CompletedProcess([], 0, stdout=transcript.encode("utf-8"))
-        with patch("voice_query.subprocess.run", return_value=result) as run, \
+        with patch("voice_query._memory_too_low_for_asr", return_value=False), \
+                patch("voice_query.subprocess.run", return_value=result) as run, \
                 patch("voice_query.query_preview", return_value=PREVIEW) as preview:
             self.assertEqual(recognizer(PCM), PREVIEW)
         run.assert_called_once()
@@ -184,10 +186,34 @@ class VoiceQueryTest(TestCase):
 
     def test_asr_timeout_and_invalid_transcript_fail_closed(self):
         recognizer = VoiceRecognizer("/venv/bin/python", "/models/mandarin")
-        with patch("voice_query.subprocess.run", side_effect=TimeoutExpired([], ASR_TIMEOUT)):
-            self.assertEqual(recognizer(PCM), error_wire("UNAVAILABLE"))
-        with patch("voice_query.subprocess.run", return_value=CompletedProcess([], 0, stdout=b"\xff")):
-            self.assertEqual(recognizer(PCM), error_wire("UNAVAILABLE"))
+        with patch("voice_query._memory_too_low_for_asr", return_value=False):
+            with patch("voice_query.subprocess.run", side_effect=TimeoutExpired([], ASR_TIMEOUT)):
+                self.assertEqual(recognizer(PCM), error_wire("UNAVAILABLE"))
+            with patch("voice_query.subprocess.run", return_value=CompletedProcess([], 0, stdout=b"\xff")):
+                self.assertEqual(recognizer(PCM), error_wire("UNAVAILABLE"))
+
+    def test_asr_does_not_spawn_when_linux_memory_available_is_below_threshold(self):
+        recognizer = VoiceRecognizer("/venv/bin/python", "/models/mandarin")
+        with TemporaryDirectory() as directory, patch("voice_query.subprocess.run") as run:
+            meminfo = Path(directory) / "meminfo"
+            meminfo.write_text("MemFree: 512000 kB\nMemAvailable:   262143 kB\n", encoding="ascii")
+            with patch("voice_query.MEMINFO_PATH", meminfo):
+                self.assertEqual(recognizer(PCM), error_wire("BUSY"))
+        run.assert_not_called()
+
+    def test_asr_still_runs_at_threshold_or_when_linux_memory_available_is_unknown(self):
+        recognizer = VoiceRecognizer("/venv/bin/python", "/models/mandarin")
+        result = CompletedProcess([], 0, stdout=b"")
+        for data in (None, b"MemAvailable:     262144 kB\n", b"MemFree: 123 kB\n",
+                     b"MemAvailable: 123\n", b"MemAvailable: \xff kB\n"):
+            with self.subTest(data=data), TemporaryDirectory() as directory:
+                meminfo = Path(directory) / "meminfo"
+                if data is not None:
+                    meminfo.write_bytes(data)
+                with patch("voice_query.MEMINFO_PATH", meminfo), \
+                        patch("voice_query.subprocess.run", return_value=result) as run:
+                    self.assertEqual(recognizer(PCM), error_wire("NO_SPEECH"))
+                run.assert_called_once()
 
 
 class VoiceHttpTest(TestCase):
@@ -226,10 +252,45 @@ class VoiceHttpTest(TestCase):
             with self.subTest(transcript=transcript):
                 recognize = Mock(return_value=query_preview(transcript, now=TODAY))
                 recovery = Mock()
-                with self.server(recognize, recovery=recovery) as port:
-                    self.assertEqual(self.request(port), (200, expected))
+                records = Queue()
+                clock = [0, 2_000_000, 3_000_000, 58_000_000, 59_000_000, 60_000_000]
+                with patch("serve_snapshot.time.monotonic_ns", side_effect=clock), \
+                        patch("serve_snapshot.print", create=True,
+                              side_effect=lambda record, **options: records.put(record)):
+                    with self.server(recognize, recovery=recovery) as port:
+                        self.assertEqual(self.request(port), (200, expected))
+                        self.assertEqual(records.get(timeout=1),
+                                         f"TENNIS_VOICE_TIMING status=200 pcm_bytes={MIN_PCM_BYTES} "
+                                         "upload_ms=2 asr_ms=55 response_ms=1 outcome=reply")
                 recognize.assert_called_once_with(PCM)
                 self.assertEqual(recovery.mock_calls, [])
+                self.assertTrue(records.empty())
+
+    def test_voice_upload_failures_log_only_timings_and_release_lock(self):
+        recognize = Mock(return_value=PREVIEW)
+        records = Queue()
+        reads = [TimeoutError(), None, ConnectionResetError(), PCM]
+        with patch.object(SnapshotHandler, "_read_pcm", side_effect=reads), \
+                patch("serve_snapshot.print", create=True,
+                      side_effect=lambda record, **options: records.put(record)):
+            with self.server(recognize) as port:
+                self.assertEqual(self.request(port), (408, b"Audio upload timeout\n"))
+                self.assertRegex(records.get(timeout=1),
+                                 rf"^TENNIS_VOICE_TIMING status=408 pcm_bytes={MIN_PCM_BYTES} "
+                                 r"upload_ms=\d+ asr_ms=0 response_ms=\d+ outcome=upload_timeout$")
+                self.assertEqual(self.request(port), (400, b"Incomplete audio\n"))
+                self.assertRegex(records.get(timeout=1),
+                                 rf"^TENNIS_VOICE_TIMING status=400 pcm_bytes={MIN_PCM_BYTES} "
+                                 r"upload_ms=\d+ asr_ms=0 response_ms=\d+ outcome=incomplete$")
+                with self.assertRaises(ConnectionResetError):
+                    self.request(port)
+                self.assertRegex(records.get(timeout=1),
+                                 rf"^TENNIS_VOICE_TIMING status=0 pcm_bytes={MIN_PCM_BYTES} "
+                                 r"upload_ms=\d+ asr_ms=0 response_ms=0 outcome=client_disconnect$")
+                self.assertEqual(self.request(port), (200, PREVIEW))
+                self.assertTrue(records.get(timeout=1).endswith(" outcome=reply"))
+        recognize.assert_called_once_with(PCM)
+        self.assertTrue(records.empty())
 
     def test_authentication_and_request_validation_precede_recognition(self):
         recognize = Mock(return_value=PREVIEW)

@@ -506,6 +506,20 @@ PY
 
 支持语音附近查询的固件可以识别「查附近，明天晚上六点到八点」。部署新版 `voice_query.py` 后，语音 POST 返回 `TENNIS_VOICE1` 和 `NEAR,YYYY-MM-DD,HH,HH`。板端先显示黑白计分牌预览，长按 `KEY` 确认后再发送同条件的三场馆 GET 请求。 [语音附近查询操作与实机结果](../examples/arduino/Tennis_RLCD_Voice/README.md#2026-12-06-附近语音实机验证)
 
+### 语音 504 与分段计时
+
+实测发现线上 Nginx 的附近语音路由原本只等待上游 5 秒。用同一 Nginx 程序在回环地址复现时，上游先收齐 136704 字节，再等 6.2 秒写响应。5 秒配置返回 HTTP `504`，Nginx 报告等待上游响应头超时。改用 15 秒后返回 HTTP `200`。
+
+线上该路由的 Nginx 上游读取超时已更新为 15 秒，固件将语音 POST 的 HTTP 读超时设为 18 秒。后端读取 PCM 的预算为 3 秒，识别预算为 7 秒。Wi-Fi 连接、TLS 握手、余场 GET 和二维码轮询沿用原计时。
+
+板端 `TENNIS_VOICE TIMING` 记录 HTTP 状态、PCM 字节数、请求总耗时和读到的响应字节数。VPS 日志中的 `TENNIS_VOICE_TIMING` 分别记录 `upload_ms`（从代理读取 PCM）、`asr_ms`（识别和解析）与 `response_ms`（向代理写响应）。板端的总耗时另含 TLS、设备到代理的传输和等待时间。日志只记录数值与固定结果标签。
+
+排查期间还观测到一次主机内存与 I/O 压力同时升高，SSH 和普通日历也超时。服务恢复初期采样时，可用内存约 56 MiB。当 Linux 报告的可用内存低于 256 MiB，语音接口返回 `ERROR,BUSY`，该次请求不启动识别进程。客户端可在内存恢复后重新录音。
+
+```sh
+journalctl --user -u tennis-display-direct.service --since "5 minutes ago" | grep TENNIS_VOICE_TIMING
+```
+
 如需停用语音，从当前启动配置移除两项语音环境变量或对应的命令行参数，重启显示服务并用开发板验证日历回读。
 
 ## 9. 金桥站附近场馆
